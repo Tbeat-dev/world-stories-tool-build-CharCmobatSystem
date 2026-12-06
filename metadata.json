@@ -1,0 +1,6 @@
+{
+  "name": "BladeForge Combat & VFX Engine",
+  "description": "3D Character Combat, Weapon Sockets, Hitbox Timeline, Standalone WebGL VFX Engine, and Playtest Arena.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

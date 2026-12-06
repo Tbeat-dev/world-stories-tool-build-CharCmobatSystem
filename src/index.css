@@ -1,0 +1,263 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-slate-950: #04130d;
+  --color-slate-900: #0b0d10;
+  --color-slate-800: #222830;
+  --color-slate-700: #2c333e;
+  --color-slate-500: #6e7681;
+  --color-slate-400: #8d96a0;
+  --color-slate-300: #bec5ce;
+  --color-slate-200: #dde2e8;
+  --color-slate-100: #f0f3f6;
+}
+
+@layer base {
+  :root {
+    --font-display: 'Chakra Petch', 'JetBrains Mono', sans-serif;
+    --font-body: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', monospace;
+
+    --tbeat-bg-deep: #0b0d10;
+    --tbeat-bg-panel: #121518;
+    --tbeat-bg-surface: #171b20;
+    --tbeat-bg-elevated: #1e2329;
+    --tbeat-border: #232931;
+    --tbeat-border-strong: #2e3641;
+    --tbeat-accent: #10b981;
+    --tbeat-accent-hover: #22d394;
+    --tbeat-accent-soft: rgba(16, 185, 129, 0.14);
+    --tbeat-accent-border: rgba(16, 185, 129, 0.55);
+    --tbeat-accent-text: #5eead4;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-body);
+    background-color: var(--tbeat-bg-deep);
+    color: #dde2e8;
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background-color: rgba(16, 185, 129, 0.28);
+    color: #d1fae5;
+  }
+
+  /* Crisp DCC studio inputs & selects */
+  input[type='text'],
+  input[type='number'],
+  select,
+  textarea {
+    background-color: #0e1114;
+    border-color: var(--tbeat-border-strong);
+    color: #e6ebf0;
+    border-radius: 4px;
+    transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+  }
+
+  input[type='text']:focus,
+  input[type='number']:focus,
+  select:focus,
+  textarea:focus {
+    outline: none;
+    border-color: var(--tbeat-accent);
+    box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.35);
+  }
+
+  button {
+    border-radius: 4px;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+  letter-spacing: 0.02em;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* === T-BEAT STUDIO OBSIDIAN SURFACE OVERRIDES === */
+.bg-\[\#0d0f13\],
+.bg-\[\#0f1218\],
+.bg-\[\#10131a\] {
+  background-color: var(--tbeat-bg-deep);
+}
+
+.bg-\[\#12151c\],
+.bg-\[\#141821\] {
+  background-color: var(--tbeat-bg-panel);
+}
+
+.bg-\[\#12151c\]\/95 {
+  background-color: rgba(18, 21, 24, 0.96);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+
+.bg-\[\#181c26\],
+.bg-\[\#1a1f2b\] {
+  background-color: var(--tbeat-bg-surface);
+}
+
+.bg-slate-800,
+.bg-slate-800\/80 {
+  background-color: var(--tbeat-bg-surface);
+}
+
+.hover\:bg-slate-800:hover,
+.hover\:bg-slate-700:hover {
+  background-color: var(--tbeat-bg-elevated);
+}
+
+.bg-slate-700 {
+  background-color: #262d36;
+}
+
+.border-slate-800,
+.border-slate-800\/90,
+.border-slate-800\/80,
+.border-slate-800\/70 {
+  border-color: var(--tbeat-border);
+}
+
+.border-slate-800\/40 {
+  border-color: rgba(35, 41, 49, 0.65);
+}
+
+.border-slate-700,
+.border-slate-700\/80 {
+  border-color: var(--tbeat-border-strong);
+}
+
+/* === TOP STUDIO BAR === */
+header {
+  height: 44px;
+  background-color: #101316;
+  border-bottom: 1px solid var(--tbeat-border);
+}
+
+header .font-display {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #f0f4f8;
+}
+
+header .font-display::before {
+  content: '';
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: linear-gradient(135deg, #22d394, #059669);
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.55);
+}
+
+header nav button {
+  font-size: 12px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  border-radius: 0;
+}
+
+/* === T-BEAT MINT-EMERALD PRIMARY ACCENT SYSTEM === */
+.bg-amber-500,
+.bg-emerald-500 {
+  background-color: var(--tbeat-accent);
+  color: #03150e;
+  border-color: rgba(52, 211, 153, 0.45);
+  box-shadow: 0 1px 10px rgba(16, 185, 129, 0.18);
+}
+
+.hover\:bg-amber-400:hover,
+.hover\:bg-emerald-400:hover {
+  background-color: var(--tbeat-accent-hover);
+}
+
+.border-amber-500 {
+  border-color: var(--tbeat-accent);
+}
+
+.border-amber-500\/60,
+.border-amber-500\/50 {
+  border-color: var(--tbeat-accent-border);
+}
+
+.focus\:border-amber-500:focus {
+  border-color: var(--tbeat-accent);
+}
+
+.bg-amber-500\/15,
+.bg-amber-500\/20 {
+  background-color: var(--tbeat-accent-soft);
+}
+
+.text-amber-300,
+.text-amber-200 {
+  color: var(--tbeat-accent-text);
+}
+
+.accent-amber-500 {
+  accent-color: var(--tbeat-accent);
+}
+
+.bg-amber-400 {
+  background-color: var(--tbeat-accent);
+}
+
+.ring-amber-400 {
+  --tw-ring-color: var(--tbeat-accent-hover);
+}
+
+/* Preserve semantic warm amber ONLY for warning alerts & Startup combat phase */
+.bg-amber-500\/10 {
+  background-color: rgba(217, 119, 6, 0.12);
+}
+
+.bg-amber-500\/10 .text-amber-200,
+.bg-amber-500\/10 .text-amber-400,
+.bg-amber-500\/35 .text-amber-200 {
+  color: #fbbf24;
+}
+
+.bg-amber-500\/35 {
+  background-color: rgba(217, 119, 6, 0.28);
+}
+
+/* Sharp 4px studio radius across cards, panels, and pills */
+.rounded {
+  border-radius: 4px;
+}
+
+/* Custom thin dark scrollbars matching T-BEAT STUDIO */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0e1114;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #272e37;
+  border-radius: 2px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #38414e;
+}
