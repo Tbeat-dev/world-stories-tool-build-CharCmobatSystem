@@ -11,6 +11,7 @@ interface TimelineBarProps {
   currentTime: number;
   duration: number;
   isPlaying: boolean;
+  canPlay?: boolean;
   playbackSpeed: number;
   activeMove: CombatMoveDef | null;
   vfxBindings: VfxBinding[];
@@ -33,6 +34,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
   currentTime,
   duration,
   isPlaying,
+  canPlay = true,
   playbackSpeed,
   activeMove,
   vfxBindings,
@@ -104,13 +106,16 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
           <button
             type="button"
             onClick={onTogglePlay}
-            className="flex items-center gap-1.5 px-3 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
+            disabled={!canPlay}
+            className="flex items-center gap-1.5 px-3 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
             {isPlaying ? 'Tạm dừng' : 'Phát'}
           </button>
 
           <select
+            aria-label="Clip animation"
+            title="Clip animation"
             value={clipName}
             onChange={(e) => onSelectClip(e.target.value)}
             className="bg-[#181c26] border border-slate-700/80 rounded px-2.5 py-1 text-xs text-slate-200 focus:outline-none focus:border-amber-500"
@@ -134,7 +139,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <div className="flex items-center gap-1 bg-[#181c26] border border-slate-800 rounded p-0.5">
+          <div aria-label="Tốc độ phát" className="flex items-center gap-1 bg-[#181c26] border border-slate-800 rounded p-0.5">
             {[0.25, 0.5, 1, 1.5].map((spd) => (
               <button
                 key={spd}

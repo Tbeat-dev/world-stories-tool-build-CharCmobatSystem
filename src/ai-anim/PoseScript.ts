@@ -191,13 +191,158 @@ Vector hướng là vector đơn vị gần đúng:
 
 QUY TẮC BẮT BUỘC:
 - KHÔNG bao giờ xuất góc xoay xương cục bộ (Euler/Quaternion cho tay/chân); CHỈ xuất vector hướng 3D cho arm_l/arm_r/leg_l/leg_r.
-- Frame 0 phải có đủ toàn bộ bộ phận (hips, spine, head, arm_l, arm_r, leg_l, leg_r). Các frame sau có thể bỏ qua bộ phận không đổi.
+- Phải có keyframe tại frame 0. Ở frame 0, nhóm nào không khai báo sẽ dùng pose trung tính mặc định (hips/spine/head bằng 0, các chi hướng [0, -1, 0]); không cần lặp đủ mọi nhóm.
+- Mỗi keyframe chỉ cần khai báo các nhóm thay đổi; nhóm bị bỏ qua sẽ giữ giá trị từ keyframe trước.
+- Toàn bộ kịch bản phải có ít nhất một nhóm pose (hips, spine, head hoặc tay/chân).
+- Động tác đơn giản chỉ cần 4-8 keyframes; duration 60 frames là thời lượng, không cần tạo 60 keyframes. Dùng số gọn, tối đa 2 chữ số thập phân.
 - Tổng số keyframes tối đa 24, lengthFrames từ 12 đến 300 (30 FPS).
 
 VÍ DỤ MẪU:
 1) Đứng canh gác thở: ${JSON.stringify(SAMPLE_POSE_SCRIPTS.idle)}
 2) Vẫy tay phải chào: ${JSON.stringify(SAMPLE_POSE_SCRIPTS.wave)}
 3) Vung kiếm ngang: ${JSON.stringify(SAMPLE_POSE_SCRIPTS.slash)}`;
+}
+
+export interface PoseScriptSegmentRange {
+  index: number;
+  startFrame: number;
+  lengthFrames: number;
+  keyBudget: number;
+}
+
+export function planPoseScriptSegments(
+  totalFrames: number,
+  maxSegmentFrames = 60
+): PoseScriptSegmentRange[] {
+  const total = Math.max(12, Math.min(AI_HARD_LIMITS.MAX_FRAMES, Math.round(totalFrames)));
+  const segmentCount = Math.ceil(total / Math.max(12, maxSegmentFrames));
+  const baseLength = Math.floor(total / segmentCount);
+  const extraFrames = total % segmentCount;
+  const baseKeyBudget = Math.floor(AI_HARD_LIMITS.MAX_KEYFRAMES / segmentCount);
+  const extraKeys = AI_HARD_LIMITS.MAX_KEYFRAMES % segmentCount;
+  let startFrame = 0;
+
+  return Array.from({ length: segmentCount }, (_, index) => {
+    const lengthFrames = baseLength + (index < extraFrames ? 1 : 0);
+    const segment = {
+      index,
+      startFrame,
+      lengthFrames,
+      keyBudget: baseKeyBudget + (index < extraKeys ? 1 : 0),
+    };
+    startFrame += lengthFrames;
+    return segment;
+  });
+}
+
+export function buildCompactPoseScriptSystemPrompt(): string {
+  return `Return only one compact JSON PoseScript object, no markdown or explanation.
+Use version 1, the exact requested lengthFrames, loop, inPlace true, and at most the stated keyframe budget. Include keyframes at local frame 0 and local frame lengthFrames. Use sparse keys: only hips, spine, head, arm_l, arm_r, leg_l, leg_r groups that change. Preserve the supplied start pose at frame 0 and continue smoothly from it. Use direction vectors [x,y,z] for limb upper/lower, with +Y up, +Z forward, +X character-left. Keep numeric values within ordinary human ranges and round to at most 2 decimals.`;
+}
+
+export function buildPoseScriptSegmentUserPrompt(
+  actionRequest: string,
+  segment: PoseScriptSegmentRange,
+  segmentCount: number,
+  loop: boolean,
+  startPose?: PoseScriptKey
+): string {
+  const globalEnd = segment.startFrame + segment.lengthFrames;
+  const localPose = startPose ? { ...startPose, frame: 0 } : undefined;
+  return `${actionRequest}\n\nGenerate segment ${segment.index + 1}/${segmentCount} for global frames ${segment.startFrame}..${globalEnd} (${segment.lengthFrames} local frames at 30 FPS). Return lengthFrames exactly ${segment.lengthFrames}, with local keyframes from 0 through ${segment.lengthFrames}, loop: ${loop}, inPlace: true. Use no more than ${segment.keyBudget} keyframes including the start and end. Keep the keyframes sparse and use the supplied starting pose for continuity.${localPose ? `\nStarting pose at this segment boundary: ${JSON.stringify(localPose)}` : ''}`;
+}
+
+const DEFAULT_POSE_KEY: Omit<PoseScriptKey, 'frame'> = {
+  hips: { height: 0, forward: 0, side: 0, yaw: 0, pitch: 0, roll: 0 },
+  spine: { pitch: 0, roll: 0, yaw: 0 },
+  head: { pitch: 0, roll: 0, yaw: 0 },
+  arm_l: { upper: [0, -1, 0], lower: [0, -1, 0] },
+  arm_r: { upper: [0, -1, 0], lower: [0, -1, 0] },
+  leg_l: { upper: [0, -1, 0], lower: [0, -1, 0] },
+  leg_r: { upper: [0, -1, 0], lower: [0, -1, 0] },
+};
+
+function mergePoseKeys(previous: PoseScriptKey, next: PoseScriptKey): PoseScriptKey {
+  const mergeGroup = <T extends object>(a: T | undefined, b: T | undefined) =>
+    a || b ? ({ ...(a ?? {}), ...(b ?? {}) } as T) : undefined;
+  const hips = mergeGroup(previous.hips, next.hips);
+  const spine = mergeGroup(previous.spine, next.spine);
+  const head = mergeGroup(previous.head, next.head);
+  const arm_l = mergeGroup(previous.arm_l, next.arm_l);
+  const arm_r = mergeGroup(previous.arm_r, next.arm_r);
+  const leg_l = mergeGroup(previous.leg_l, next.leg_l);
+  const leg_r = mergeGroup(previous.leg_r, next.leg_r);
+  return {
+    frame: next.frame,
+    ...(hips ? { hips } : {}),
+    ...(spine ? { spine } : {}),
+    ...(head ? { head } : {}),
+    ...(arm_l ? { arm_l } : {}),
+    ...(arm_r ? { arm_r } : {}),
+    ...(leg_l ? { leg_l } : {}),
+    ...(leg_r ? { leg_r } : {}),
+  };
+}
+
+export function getPoseScriptEndPose(script: PoseScript): PoseScriptKey {
+  let state = { frame: script.lengthFrames, ...structuredClone(DEFAULT_POSE_KEY) } as PoseScriptKey;
+  for (const key of [...script.keys].sort((a, b) => a.frame - b.frame)) {
+    state = mergePoseKeys(state, { ...key, frame: script.lengthFrames });
+  }
+  return state;
+}
+
+function limitSegmentKeys(keys: PoseScriptKey[], budget: number): PoseScriptKey[] {
+  if (keys.length <= budget) return keys;
+  const selected = new Set<number>([0, keys.length - 1]);
+  for (let i = 1; i < budget - 1; i++) {
+    selected.add(Math.round((i * (keys.length - 1)) / (budget - 1)));
+  }
+  return [...selected].sort((a, b) => a - b).map((index) => keys[index]);
+}
+
+export function stitchPoseScriptSegments(
+  segments: Array<{ startFrame: number; script: PoseScript }>,
+  totalFrames: number,
+  loop: boolean
+): PoseScript {
+  const plan = planPoseScriptSegments(totalFrames);
+  const stitchedByFrame = new Map<number, PoseScriptKey>();
+
+  for (let index = 0; index < segments.length; index++) {
+    const { startFrame, script } = segments[index];
+    const segmentRange = plan[index];
+    if (!segmentRange || segmentRange.startFrame !== startFrame) {
+      throw new Error('Các đoạn PoseScript không liền mạch theo thứ tự frame.');
+    }
+    const localKeys = [...script.keys].sort((a, b) => a.frame - b.frame);
+    const endPose = getPoseScriptEndPose(script);
+    const withEnd = localKeys.some((key) => key.frame === script.lengthFrames)
+      ? localKeys.map((key) =>
+          key.frame === script.lengthFrames ? mergePoseKeys(key, endPose) : key
+        )
+      : [...localKeys, endPose].sort((a, b) => a.frame - b.frame);
+    const limited = limitSegmentKeys(withEnd, segmentRange.keyBudget);
+
+    for (const key of limited) {
+      const globalKey = { ...key, frame: startFrame + key.frame };
+      const existing = stitchedByFrame.get(globalKey.frame);
+      stitchedByFrame.set(
+        globalKey.frame,
+        existing ? mergePoseKeys(existing, globalKey) : globalKey
+      );
+    }
+  }
+
+  const keys = [...stitchedByFrame.values()].sort((a, b) => a.frame - b.frame);
+  return {
+    version: 1,
+    name: segments[0]?.script.name ?? 'AI_Generated_Pose',
+    lengthFrames: Math.round(totalFrames),
+    loop,
+    inPlace: true,
+    keys: limitSegmentKeys(keys, AI_HARD_LIMITS.MAX_KEYFRAMES),
+  };
 }
 
 function checkNumberRange(
@@ -242,9 +387,15 @@ function checkDirectionVector(
   return [x / len, y / len, z / len];
 }
 
-export function validatePoseScript(raw: unknown): ValidationOutcome<PoseScript> {
+export function validatePoseScript(
+  raw: unknown,
+  options: { dropInvalidTracks?: boolean } = {}
+): ValidationOutcome<PoseScript> {
   const errors: string[] = [];
-  if (!raw || typeof raw !== 'object') {
+  const dropInvalidTracks = Boolean(options.dropInvalidTracks);
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    Boolean(value && typeof value === 'object' && !Array.isArray(value));
+  if (!isRecord(raw)) {
     return { valid: false, value: null, errors: ['PoseScript phải là đối tượng JSON.'] };
   }
 
@@ -261,87 +412,118 @@ export function validatePoseScript(raw: unknown): ValidationOutcome<PoseScript> 
   }
   if (!Array.isArray(obj.keys) || obj.keys.length === 0) {
     errors.push('PoseScript.keys không được rỗng.');
-  } else if (obj.keys.length > AI_HARD_LIMITS.MAX_KEYFRAMES) {
-    errors.push(`Số keyframes (${obj.keys.length}) vượt quá giới hạn tối đa ${AI_HARD_LIMITS.MAX_KEYFRAMES}.`);
   }
-
   if (errors.length > 0) return { valid: false, value: null, errors };
 
   const lengthFrames = Math.round(obj.lengthFrames!);
   const cleanKeys: PoseScriptKey[] = [];
+  const cleanTrack = <T>(
+    rawTrack: unknown,
+    frame: number,
+    name: string,
+    parse: (track: Record<string, unknown>, trackErrors: string[]) => T | undefined
+  ): T | undefined => {
+    if (rawTrack === undefined) return undefined;
+    const trackErrors: string[] = [];
+    const value = isRecord(rawTrack)
+      ? parse(rawTrack, trackErrors)
+      : (trackErrors.push(`Frame ${frame} ${name} phải là đối tượng.`), undefined);
+    if (trackErrors.length > 0) {
+      if (!dropInvalidTracks) errors.push(...trackErrors);
+      return undefined;
+    }
+    return value;
+  };
+  const cleanNumericGroup = (
+    rawTrack: unknown,
+    frame: number,
+    name: string,
+    ranges: Record<string, [number, number]>
+  ): Record<string, number> | undefined =>
+    cleanTrack(rawTrack, frame, name, (track, trackErrors) => {
+      const values: Record<string, number> = {};
+      for (const [field, [min, max]] of Object.entries(ranges)) {
+        const value = checkNumberRange(track[field], min, max, `Frame ${frame} ${name}.${field}`, trackErrors);
+        if (value !== undefined) values[field] = value;
+      }
+      return Object.keys(values).length > 0 ? values : undefined;
+    });
 
   for (let i = 0; i < obj.keys!.length; i++) {
-    const k = obj.keys![i] as Partial<PoseScriptKey>;
+    const rawKey = obj.keys![i];
+    if (!isRecord(rawKey)) {
+      if (!dropInvalidTracks) errors.push(`Key #${i + 1} phải là đối tượng.`);
+      continue;
+    }
+    const k = rawKey as Partial<PoseScriptKey>;
     if (typeof k.frame !== 'number' || !Number.isFinite(k.frame)) {
-      errors.push(`Key #${i + 1}: frame không hợp lệ.`);
+      if (!dropInvalidTracks) errors.push(`Key #${i + 1}: frame không hợp lệ.`);
       continue;
     }
     const frame = Math.round(k.frame);
     if (frame < 0 || frame > lengthFrames) {
-      errors.push(`Key #${i + 1}: frame ${frame} nằm ngoài [0, ${lengthFrames}].`);
+      if (!dropInvalidTracks) errors.push(`Key #${i + 1}: frame ${frame} nằm ngoài [0, ${lengthFrames}].`);
       continue;
     }
 
-    const cleanHips: PoseScriptHips | undefined = k.hips
-      ? {
-          height: checkNumberRange(k.hips.height, -0.5, 0.2, `Frame ${frame} hips.height`, errors),
-          forward: checkNumberRange(k.hips.forward, -0.3, 0.3, `Frame ${frame} hips.forward`, errors),
-          side: checkNumberRange(k.hips.side, -0.3, 0.3, `Frame ${frame} hips.side`, errors),
-          yaw: checkNumberRange(k.hips.yaw, -90, 90, `Frame ${frame} hips.yaw`, errors),
-          pitch: checkNumberRange(k.hips.pitch, -45, 45, `Frame ${frame} hips.pitch`, errors),
-          roll: checkNumberRange(k.hips.roll, -30, 30, `Frame ${frame} hips.roll`, errors),
-        }
-      : undefined;
+    const cleanHips = cleanNumericGroup(k.hips, frame, 'hips', {
+      height: [-0.5, 0.2], forward: [-0.3, 0.3], side: [-0.3, 0.3],
+      yaw: [-90, 90], pitch: [-45, 45], roll: [-30, 30],
+    }) as PoseScriptHips | undefined;
+    const cleanSpine = cleanNumericGroup(k.spine, frame, 'spine', {
+      pitch: [-60, 60], roll: [-40, 40], yaw: [-60, 60],
+    }) as PoseScriptSpine | undefined;
+    const cleanHead = cleanNumericGroup(k.head, frame, 'head', {
+      pitch: [-45, 45], yaw: [-80, 80], roll: [-30, 30],
+    }) as PoseScriptSpine | undefined;
+    const cleanLimb = (rawLimb: unknown, name: string): PoseScriptLimb | undefined =>
+      cleanTrack(rawLimb, frame, name, (limb, trackErrors) => {
+        const upper = checkDirectionVector(limb.upper, `Frame ${frame} ${name}.upper`, trackErrors);
+        const lower = checkDirectionVector(limb.lower, `Frame ${frame} ${name}.lower`, trackErrors);
+        return upper || lower ? { ...(upper ? { upper } : {}), ...(lower ? { lower } : {}) } : undefined;
+      });
 
-    const cleanSpine: PoseScriptSpine | undefined = k.spine
-      ? {
-          pitch: checkNumberRange(k.spine.pitch, -60, 60, `Frame ${frame} spine.pitch`, errors),
-          roll: checkNumberRange(k.spine.roll, -40, 40, `Frame ${frame} spine.roll`, errors),
-          yaw: checkNumberRange(k.spine.yaw, -60, 60, `Frame ${frame} spine.yaw`, errors),
-        }
-      : undefined;
-
-    const cleanHead: PoseScriptSpine | undefined = k.head
-      ? {
-          pitch: checkNumberRange(k.head.pitch, -45, 45, `Frame ${frame} head.pitch`, errors),
-          yaw: checkNumberRange(k.head.yaw, -80, 80, `Frame ${frame} head.yaw`, errors),
-          roll: checkNumberRange(k.head.roll, -30, 30, `Frame ${frame} head.roll`, errors),
-        }
-      : undefined;
-
-    const cleanLimb = (limb: Partial<PoseScriptLimb> | undefined, name: string): PoseScriptLimb | undefined => {
-      if (!limb) return undefined;
-      return {
-        upper: checkDirectionVector(limb.upper, `Frame ${frame} ${name}.upper`, errors),
-        lower: checkDirectionVector(limb.lower, `Frame ${frame} ${name}.lower`, errors),
-      };
-    };
-
+    const arm_l = cleanLimb(k.arm_l, 'arm_l');
+    const arm_r = cleanLimb(k.arm_r, 'arm_r');
+    const leg_l = cleanLimb(k.leg_l, 'leg_l');
+    const leg_r = cleanLimb(k.leg_r, 'leg_r');
     cleanKeys.push({
       frame,
       ...(cleanHips ? { hips: cleanHips } : {}),
       ...(cleanSpine ? { spine: cleanSpine } : {}),
       ...(cleanHead ? { head: cleanHead } : {}),
-      ...(k.arm_l ? { arm_l: cleanLimb(k.arm_l, 'arm_l') } : {}),
-      ...(k.arm_r ? { arm_r: cleanLimb(k.arm_r, 'arm_r') } : {}),
-      ...(k.leg_l ? { leg_l: cleanLimb(k.leg_l, 'leg_l') } : {}),
-      ...(k.leg_r ? { leg_r: cleanLimb(k.leg_r, 'leg_r') } : {}),
+      ...(arm_l ? { arm_l } : {}),
+      ...(arm_r ? { arm_r } : {}),
+      ...(leg_l ? { leg_l } : {}),
+      ...(leg_r ? { leg_r } : {}),
     });
   }
 
   cleanKeys.sort((a, b) => a.frame - b.frame);
-
-  if (cleanKeys.length === 0 || cleanKeys[0].frame !== 0) {
-    errors.push('PoseScript bắt buộc phải có keyframe tại frame 0.');
-  } else {
-    const f0 = cleanKeys[0];
-    if (!f0.hips || !f0.arm_l?.upper || !f0.arm_r?.upper || !f0.leg_l?.upper || !f0.leg_r?.upper) {
-      errors.push('Frame 0 phải khai báo đầy đủ hips, arm_l, arm_r, leg_l, leg_r.');
-    }
+  const deduplicatedKeys = cleanKeys.reduce<PoseScriptKey[]>((keys, key) => {
+    const previous = keys[keys.length - 1];
+    if (previous?.frame === key.frame) keys[keys.length - 1] = mergePoseKeys(previous, key);
+    else keys.push(key);
+    return keys;
+  }, []);
+  if (deduplicatedKeys.length === 0) {
+    errors.push('PoseScript.keys không có keyframe hợp lệ.');
+  } else if (deduplicatedKeys[0].frame !== 0) {
+    if (dropInvalidTracks) deduplicatedKeys.unshift({ ...deduplicatedKeys[0], frame: 0 });
+    else errors.push('PoseScript bắt buộc phải có keyframe tại frame 0.');
   }
-
+  const hasPoseData = deduplicatedKeys.some((key) =>
+    Boolean(key.hips || key.spine || key.head || key.arm_l || key.arm_r || key.leg_l || key.leg_r)
+  );
+  if (!hasPoseData) errors.push('PoseScript phải có ít nhất một nhóm dữ liệu pose.');
+  if (deduplicatedKeys.length > AI_HARD_LIMITS.MAX_KEYFRAMES && !dropInvalidTracks) {
+    errors.push(`Số keyframes (${deduplicatedKeys.length}) vượt quá giới hạn tối đa ${AI_HARD_LIMITS.MAX_KEYFRAMES}.`);
+  }
   if (errors.length > 0) return { valid: false, value: null, errors };
 
+  const boundedKeys = dropInvalidTracks
+    ? limitSegmentKeys(deduplicatedKeys, AI_HARD_LIMITS.MAX_KEYFRAMES)
+    : deduplicatedKeys;
   return {
     valid: true,
     value: {
@@ -350,7 +532,7 @@ export function validatePoseScript(raw: unknown): ValidationOutcome<PoseScript> 
       lengthFrames,
       loop: Boolean(obj.loop),
       inPlace: obj.inPlace !== false,
-      keys: cleanKeys,
+      keys: boundedKeys,
     },
     errors: [],
   };

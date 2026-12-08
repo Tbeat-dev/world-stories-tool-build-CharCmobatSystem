@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CheckSquare,
+  FileDown,
   PanelRightClose,
   PanelRightOpen,
   Redo2,
@@ -8,8 +10,6 @@ import {
   Undo2,
 } from 'lucide-react';
 import { StudioEngine, type PlaybackSnapshot } from './combat/StudioEngine';
-import { createDefaultCombatMoves } from './combat/RigBuilder';
-import { createDefaultVfxBindings, createDefaultVfxPresets } from './vfx/VfxPresets';
 import {
   buildCombatFileSnapshot,
   buildStandaloneVfxJsBundle,
@@ -21,20 +21,18 @@ import {
   validateForExport,
 } from './combat/CombatExport';
 import { normalizeClipName, validateCombatFile } from './combat/combatMath';
+import type { AnimSkill } from './animation/skills/types';
+import { SkillRegistry } from './animation/skills/SkillRegistry';
+import { STARTER_SKILLS } from './animation/skills/starterSkills';
 import type {
-  BoneNamingMode,
   CombatFile,
   CombatHitboxDef,
   CombatMoveDef,
   PropWeaponId,
-  SocketDef,
-  StudioTab,
   ValidationResult,
 } from './combat/types';
 import type { PlaytestHudSnapshot } from './combat/PlaytestController';
-import type { VfxBinding, VfxPreset } from './vfx/VfxSystem';
 import { TimelineBar } from './combat-ui/TimelineBar';
-import { InspectorPanel } from './combat-ui/InspectorPanel';
 import { AutoRigPanel } from './combat-ui/AutoRigPanel';
 import { PoseAnimatorOverlay } from './combat-ui/PoseAnimatorOverlay';
 import type {
@@ -43,6 +41,7 @@ import type {
   RigQualitySummary,
   SkeletonType,
 } from './rigging/AutoRigWorkflow';
+import { DEFAULT_RIG_EXTRAS, type RigExtras, type RigTemplateId } from './rigging/RigTemplates';
 import {
   AnimatorUndoStack,
   createAuthoredClipFromBindPose,
@@ -67,46 +66,77 @@ import type {
   PoseSnapshotMap,
 } from './animator/types';
 import { AiAnimPanel } from './ai-anim/AiAnimPanel';
+import { isClipLooped } from './ai-anim/EditPlan';
 import type { CombatAnnotationDraft } from './ai-anim/types';
+import type {
+  AnimClip,
+  PipelineStepId,
+  ProjectState,
+  ValidationIssueItem,
+} from './store/projectTypes';
+import {
+  applyLegacyCombatFileV1,
+  applyRigChangeToProject,
+  buildProjectPackageV2,
+  buildSampleAnimator,
+  combatMovesToProjectMoves,
+  createInitialProjectState,
+  deleteClipWithResolution,
+  deleteSocketWithResolution,
+  inspectClipUsage,
+  inspectSocketUsage,
+  projectMovesToCombatMoves,
+  serializeThreeClipTracks,
+  socketDefsToSockets,
+  socketsToSocketDefs,
+  threeClipToAnimClip,
+  validateAndImportProjectPackageV2,
+} from './store/projectStore';
+import {
+  computeBoneMapHash,
+  getStepGates,
+  validateMoveReferences,
+  validateProjectAll,
+} from './store/projectValidation';
+import { PipelineStepperBar } from './components/studio/PipelineStepperBar';
+import { ValidationDrawer } from './components/studio/ValidationDrawer';
+import { ExportImportModal } from './components/studio/ExportImportModal';
+import { AnimationStagePanel } from './components/studio/AnimationStagePanel';
+import { AnimatorStagePanel } from './components/studio/AnimatorStagePanel';
+import { ItemMoveStagePanel } from './components/studio/ItemMoveStagePanel';
+import { GameplayStagePanel } from './components/studio/GameplayStagePanel';
 
-interface EditorSnapshot {
-  sockets: SocketDef[];
-  moves: CombatMoveDef[];
-  vfxPresets: VfxPreset[];
-  vfxBindings: VfxBinding[];
+function sanitizeProjectAnimationSkills(raw: unknown): AnimSkill[] {
+  const registry = new SkillRegistry(STARTER_SKILLS);
+  registry.loadProjectSkills(raw);
+  return registry.getProjectSkills();
 }
 
 export function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<StudioEngine | null>(null);
 
-  const [activeTab, setActiveTab] = useState<StudioTab>('moves');
+  // Single Source of Truth: Project Store
+  const [project, setProject] = useState<ProjectState>(() => createInitialProjectState());
+  const [activeStep, setActiveStep] = useState<PipelineStepId>('character');
+  const [animManualComposerOpen, setAnimManualComposerOpen] = useState(false);
+  const [step4SubTab, setStep4SubTab] = useState<'sockets' | 'moves' | 'vfx'>('sockets');
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [validationOpen, setValidationOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
   const [inPlaytest, setInPlaytest] = useState(false);
   const [contextLost, setContextLost] = useState(false);
+  const [viewportFps, setViewportFps] = useState(60);
 
-  // Character & Clip Metadata
-  const [characterName, setCharacterName] = useState('Vanguard_Knight');
+  // Runtime/Engine view metadata
   const [boneNames, setBoneNames] = useState<string[]>([]);
-  const [availableClips, setAvailableClips] = useState<{ name: string; duration: number }[]>([]);
   const [selectedExportClips, setSelectedExportClips] = useState<string[]>([]);
-
-  // Combat & VFX State
   const [equippedProp, setEquippedProp] = useState<PropWeaponId>('longsword');
   const [hasPropWarning, setHasPropWarning] = useState(false);
-  const [sockets, setSockets] = useState<SocketDef[]>([]);
-  const [selectedSocketName, setSelectedSocketName] = useState<string | null>(null);
+  const [socketWarning, setSocketWarning] = useState<string | null>(null);
   const [gizmoMode, setGizmoMode] = useState<'translate' | 'rotate'>('translate');
   const [showSkeleton, setShowSkeleton] = useState(false);
   const [showSocketGizmos, setShowSocketGizmos] = useState(true);
-
-  const [moves, setMoves] = useState<CombatMoveDef[]>(() => createDefaultCombatMoves('default'));
-  const [selectedMoveId, setSelectedMoveId] = useState<string>('move_light_1');
-
-  const [vfxPresets, setVfxPresets] = useState<VfxPreset[]>(() => createDefaultVfxPresets());
-  const [vfxBindings, setVfxBindings] = useState<VfxBinding[]>(() => createDefaultVfxBindings());
-  const [selectedPresetId, setSelectedPresetId] = useState<string>('vfx_kiem_khi_do');
-  const [selectedBindingId, setSelectedBindingId] = useState<string | null>('bind_light1_ribbon');
 
   // Playback State
   const [playback, setPlayback] = useState<PlaybackSnapshot>({
@@ -118,7 +148,6 @@ export function App() {
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
 
   // Export & Import State
-  const [boneNaming, setBoneNaming] = useState<BoneNamingMode>('default');
   const [skeletonOnly, setSkeletonOnly] = useState(false);
   const [includeMirroredMoves, setIncludeMirroredMoves] = useState(false);
   const [exportFormat, setExportFormat] = useState<'glb' | 'fbx'>('glb');
@@ -139,20 +168,24 @@ export function App() {
     hitStopRemainingMs: 0,
   });
 
-  // Undo / Redo Stacks (max 50)
-  const undoStackRef = useRef<EditorSnapshot[]>([]);
-  const redoStackRef = useRef<EditorSnapshot[]>([]);
+  // Undo / Redo Stacks (max 50) over ProjectState
+  const undoStackRef = useRef<ProjectState[]>([]);
+  const redoStackRef = useRef<ProjectState[]>([]);
   const [undoCount, setUndoCount] = useState(0);
   const [redoCount, setRedoCount] = useState(0);
 
   // === PHASE R: AUTO-RIG STATE ===
   const [rigAnalysis, setRigAnalysis] = useState<ModelAnalysisReport | null>(null);
   const [rigSkeletonType, setRigSkeletonType] = useState<SkeletonType>('human');
+  const [rigTemplateId, setRigTemplateId] = useState<RigTemplateId>('humanoid');
+  const [rigExtras, setRigExtras] = useState<RigExtras>(DEFAULT_RIG_EXTRAS);
+  const [rigHeadStiffness, setRigHeadStiffness] = useState(0.92);
   const [rigStep, setRigStep] = useState<RigProcessStep | null>(null);
   const [guidedWizardMode, setGuidedWizardMode] = useState(false);
   const [wizardAwaitingConfirm, setWizardAwaitingConfirm] = useState(false);
   const [rigSummary, setRigSummary] = useState<RigQualitySummary | null>(null);
   const [rigError, setRigError] = useState<string | null>(null);
+  const [selectedRigBone, setSelectedRigBone] = useState<string | null>(null);
 
   // === PHASE K & K+: POSE & KEYFRAME ANIMATOR STATE ===
   const [boneHierarchy, setBoneHierarchy] = useState<
@@ -189,54 +222,101 @@ export function App() {
   const [previewClipOverride, setPreviewClipOverride] = useState<AuthoredClip | null>(null);
   const [combatDraft, setCombatDraft] = useState<CombatAnnotationDraft | null>(null);
 
-  // Refs for StudioEngine callbacks so closures never go stale
-  const activeTabRef = useRef<StudioTab>(activeTab);
-  activeTabRef.current = activeTab;
+  // Refs for StudioEngine callbacks
+  const activeStepRef = useRef<PipelineStepId>(activeStep);
+  activeStepRef.current = activeStep;
   const poseFrameRef = useRef(poseFrame);
   poseFrameRef.current = poseFrame;
   const autoKeyRef = useRef(autoKey);
   autoKeyRef.current = autoKey;
+  const projectRef = useRef(project);
+  projectRef.current = project;
 
-  const pushUndoSnapshot = useCallback(
-    (snap: EditorSnapshot) => {
-      undoStackRef.current.push(structuredClone(snap));
-      if (undoStackRef.current.length > 50) undoStackRef.current.shift();
-      redoStackRef.current = [];
-      setUndoCount(undoStackRef.current.length);
-      setRedoCount(0);
-    },
-    []
+  // Derived Store Views (single source of truth)
+  const modelRigValid =
+    project.character.status !== 'raw' &&
+    project.character.rig !== null &&
+    project.character.rig.boneCount > 0;
+  const characterName = project.character.name;
+  const boneNaming = project.boneNaming;
+  const sockets = useMemo(
+    () => socketsToSocketDefs(project.character.sockets, project.boneNaming),
+    [project.character.sockets, project.boneNaming]
+  );
+  const characterClips = useMemo(
+    () => project.clips.filter((c) => c.characterId === project.character.id),
+    [project.clips, project.character.id]
+  );
+  const availableClips = useMemo(
+    () =>
+      characterClips.map((c) => ({ name: normalizeClipName(c.name), duration: c.duration })),
+    [characterClips]
+  );
+  const { combatMoves: moves, vfxBindings } = useMemo(
+    () =>
+      projectMovesToCombatMoves(
+        project.moves,
+        project.clips,
+        project.character.sockets,
+        project.boneNaming
+      ),
+    [project.moves, project.clips, project.character.sockets, project.boneNaming]
+  );
+  const vfxPresets = project.vfxPresets;
+  const animationSkills = project.animationSkills;
+  const selectedMoveId = project.selectedMoveId ?? moves[0]?.id ?? '';
+  const selectedSocketName = useMemo(() => {
+    const found = project.character.sockets.find(
+      (s) => s.id === project.selectedSocketId || s.name === project.selectedSocketId
+    );
+    return found?.name ?? null;
+  }, [project.character.sockets, project.selectedSocketId]);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('vfx_kiem_khi_do');
+  const [selectedBindingId, setSelectedBindingId] = useState<string | null>('bind_light1_ribbon');
+
+  // Gating & Global Validation
+  const gates = useMemo(() => getStepGates(project), [project]);
+  const validationIssues = useMemo(() => validateProjectAll(project), [project]);
+  const errorCount = useMemo(
+    () => validationIssues.filter((i) => i.severity === 'error').length,
+    [validationIssues]
+  );
+  const warningCount = useMemo(
+    () => validationIssues.filter((i) => i.severity === 'warning').length,
+    [validationIssues]
   );
 
+  const pushUndoSnapshot = useCallback((snap: ProjectState) => {
+    undoStackRef.current.push(structuredClone(snap));
+    if (undoStackRef.current.length > 50) undoStackRef.current.shift();
+    redoStackRef.current = [];
+    setUndoCount(undoStackRef.current.length);
+    setRedoCount(0);
+  }, []);
+
   const recordBeforeMutate = useCallback(() => {
-    pushUndoSnapshot({ sockets, moves, vfxPresets, vfxBindings });
-  }, [sockets, moves, vfxPresets, vfxBindings, pushUndoSnapshot]);
+    pushUndoSnapshot(projectRef.current);
+  }, [pushUndoSnapshot]);
 
   const handleUndo = useCallback(() => {
     const prev = undoStackRef.current.pop();
     if (!prev) return;
-    redoStackRef.current.push(structuredClone({ sockets, moves, vfxPresets, vfxBindings }));
-    setSockets(prev.sockets);
-    setMoves(prev.moves);
-    setVfxPresets(prev.vfxPresets);
-    setVfxBindings(prev.vfxBindings);
-    engineRef.current?.applySocketDefs(prev.sockets);
+    redoStackRef.current.push(structuredClone(projectRef.current));
+    setProject(prev);
+    engineRef.current?.applySocketDefs(socketsToSocketDefs(prev.character.sockets, prev.boneNaming));
     setUndoCount(undoStackRef.current.length);
     setRedoCount(redoStackRef.current.length);
-  }, [sockets, moves, vfxPresets, vfxBindings]);
+  }, []);
 
   const handleRedo = useCallback(() => {
     const next = redoStackRef.current.pop();
     if (!next) return;
-    undoStackRef.current.push(structuredClone({ sockets, moves, vfxPresets, vfxBindings }));
-    setSockets(next.sockets);
-    setMoves(next.moves);
-    setVfxPresets(next.vfxPresets);
-    setVfxBindings(next.vfxBindings);
-    engineRef.current?.applySocketDefs(next.sockets);
+    undoStackRef.current.push(structuredClone(projectRef.current));
+    setProject(next);
+    engineRef.current?.applySocketDefs(socketsToSocketDefs(next.character.sockets, next.boneNaming));
     setUndoCount(undoStackRef.current.length);
     setRedoCount(redoStackRef.current.length);
-  }, [sockets, moves, vfxPresets, vfxBindings]);
+  }, []);
 
   // Mount Three.js StudioEngine once
   useEffect(() => {
@@ -246,14 +326,23 @@ export function App() {
     const engine = new StudioEngine(mount, {
       onPlaybackTick: (snap) => {
         setPlayback(snap);
-        if (activeTabRef.current === 'animate') {
+        if (engineRef.current) {
+          setViewportFps(engineRef.current.getFps());
+        }
+        if (activeStepRef.current === 'animation') {
           setPoseFrame(Math.round(snap.currentTime * 30));
         }
       },
       onSocketDragged: (socketName, pos, rot) => {
-        setSockets((prev) =>
-          prev.map((s) => (s.name === socketName ? { ...s, position: pos, rotation: rot } : s))
-        );
+        setProject((prev) => ({
+          ...prev,
+          character: {
+            ...prev.character,
+            sockets: prev.character.sockets.map((s) =>
+              s.name === socketName ? { ...s, offset: pos, rotation: rot } : s
+            ),
+          },
+        }));
       },
       onPlaytestHud: (snap) => setPlaytestHud(snap),
       onContextLost: (lost) => setContextLost(lost),
@@ -281,30 +370,47 @@ export function App() {
           return next;
         });
       },
+      onRigBoneSelected: (boneName) => setSelectedRigBone(boneName),
+      onRigStructureChanged: () => {
+        const activeEngine = engineRef.current;
+        if (!activeEngine) return;
+        setBoneHierarchy(activeEngine.getBoneHierarchy());
+        setBoneNames(activeEngine.getBoneNames());
+      },
     });
 
     engineRef.current = engine;
-    const clips = engine.getClips().map((c) => ({ name: normalizeClipName(c.name), duration: c.duration }));
-    setAvailableClips(clips);
-    setSelectedExportClips(clips.map((c) => c.name));
-    setBoneNames(engine.getBoneNames());
+    const engineClips = engine.getClips();
+    const initialBoneNames = engine.getBoneNames();
+    const initialSockets = engine.sockets.exportSocketDefs();
+    let initialState = createInitialProjectState({
+      characterName: engine.getCharacterName(),
+      boneNames: initialBoneNames,
+      socketDefs: initialSockets,
+      threeClips: engineClips,
+      equippedProp: 'longsword',
+    });
+
+    // Restore localStorage legacy v1 draft cleanly if available
+    const draft = loadDraftFromStorage(engine.getCharacterName());
+    if (draft) {
+      initialState = applyLegacyCombatFileV1(initialState, {
+        ...draft,
+        animationSkills: sanitizeProjectAnimationSkills(draft.animationSkills),
+      });
+      engine.applySocketDefs(draft.sockets);
+      setStatusNotice('Đã khôi phục bản nháp tự động từ lần làm việc trước.');
+    }
+
+    setProject(initialState);
+    setSelectedExportClips(engineClips.map((c) => normalizeClipName(c.name)));
+    setBoneNames(initialBoneNames);
     setBoneHierarchy(engine.getBoneHierarchy());
     setAuthoredClip(
       createAuthoredClipFromBindPose('Custom_Slash_1', 60, engine.poseController.getBindPose())
     );
-    setSockets(engine.sockets.exportSocketDefs());
     setHasPropWarning(engine.sockets.getHasPropWarning());
-
-    // Restore localStorage draft if available
-    const draft = loadDraftFromStorage(engine.getCharacterName());
-    if (draft) {
-      setSockets(draft.sockets);
-      setMoves(draft.moves);
-      setVfxPresets(draft.vfxPresets);
-      setVfxBindings(draft.vfxBindings);
-      engine.applySocketDefs(draft.sockets);
-      setStatusNotice('Đã khôi phục bản nháp tự động từ lần làm việc trước.');
-    }
+    setSocketWarning(engine.sockets.getWarningMessage());
 
     return () => {
       engine.dispose();
@@ -312,7 +418,17 @@ export function App() {
     };
   }, []);
 
-  // Sync VFX & Combat Moves into StudioEngine whenever state changes
+  // Refresh viewport FPS readout periodically across all modes (including Playtest)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (engineRef.current) {
+        setViewportFps(engineRef.current.getFps());
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Sync VFX & Combat Moves into StudioEngine whenever store changes
   const activeMove = useMemo(
     () => moves.find((m) => m.id === selectedMoveId) ?? null,
     [moves, selectedMoveId]
@@ -339,17 +455,18 @@ export function App() {
         vfxBindings,
         includeMirroredMoves: false,
         selectedClipNames: selectedExportClips,
+        animationSkills,
       });
       saveDraftToStorage(characterName, snap);
     }, 600);
     return () => clearTimeout(timer);
-  }, [characterName, boneNaming, sockets, moves, vfxPresets, vfxBindings, selectedExportClips]);
+  }, [characterName, boneNaming, sockets, moves, vfxPresets, vfxBindings, selectedExportClips, animationSkills]);
 
-  // Enter/Exit PoseAnimate mode cleanly when switching tabs
+  // Enter/Exit PoseAnimate mode cleanly when switching steps or toggling manual composer
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine) return;
-    if (activeTab === 'animate' && !inPlaytest) {
+    if (activeStep === 'animation' && animManualComposerOpen && !inPlaytest) {
       engine.enterPoseAnimateMode();
       engine.poseController.applyPoseSnapshot(sampleAuthoredClipAtFrame(authoredClip, poseFrame));
     } else {
@@ -358,24 +475,24 @@ export function App() {
       engine.exitPoseAnimateMode();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, inPlaytest]);
+  }, [activeStep, animManualComposerOpen, inPlaytest]);
 
-  // Debounced AnimationClip rebuild when playing in PoseAnimate (avoid resetting on frame tick)
+  // Debounced AnimationClip rebuild when playing in PoseAnimate
   useEffect(() => {
     const engine = engineRef.current;
-    if (!engine || activeTab !== 'animate' || !posePlaying) return;
+    if (!engine || activeStep !== 'animation' || !animManualComposerOpen || !posePlaying) return;
     const clipToPlay = previewClipOverride ?? authoredClip;
     const timer = window.setTimeout(() => {
       const threeClip = buildThreeAnimationClip(clipToPlay);
       engine.setAuthoredPreview(threeClip, true, poseFrameRef.current);
     }, 60);
     return () => clearTimeout(timer);
-  }, [authoredClip, previewClipOverride, posePlaying, activeTab]);
+  }, [authoredClip, previewClipOverride, posePlaying, activeStep, animManualComposerOpen]);
 
   // Update Onion Skin ghost prev/next key poses
   useEffect(() => {
     const engine = engineRef.current;
-    if (!engine || activeTab !== 'animate' || !onionSkin) {
+    if (!engine || activeStep !== 'animation' || !animManualComposerOpen || !onionSkin) {
       engine?.poseController.updateOnionSkinPoses(null, null);
       return;
     }
@@ -390,18 +507,21 @@ export function App() {
       prevF !== undefined ? sampleAuthoredClipAtFrame(authoredClip, prevF) : null,
       nextF !== undefined ? sampleAuthoredClipAtFrame(authoredClip, nextF) : null
     );
-  }, [authoredClip, poseFrame, onionSkin, activeTab]);
+  }, [authoredClip, poseFrame, onionSkin, activeStep]);
 
-  // Global keyboard shortcuts (Ctrl+Z/Y, R/G/Esc, I, Delete, Ctrl+C/V)
+  // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (inPlaytest) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+      ) {
         return;
       }
 
-      if (activeTab === 'animate') {
+      if (activeStep === 'animation' && animManualComposerOpen) {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
           e.preventDefault();
           if (e.shiftKey) {
@@ -479,20 +599,47 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
-  // Handlers
+  // Helper to replace project moves/vfxBindings from CombatMoveDef[] / VfxBinding[]
+  const syncMovesAndBindingsToStore = useCallback(
+    (nextCombatMoves: CombatMoveDef[], nextVfxBindings: typeof vfxBindings) => {
+      setProject((prev) => ({
+        ...prev,
+        moves: combatMovesToProjectMoves(
+          nextCombatMoves,
+          nextVfxBindings,
+          prev.clips,
+          prev.character.id,
+          prev.animator,
+          prev.items[0]?.id
+        ),
+        vfxBindings: nextVfxBindings,
+      }));
+    },
+    []
+  );
+
+  // Socket & Item Handlers
   const handleEquipProp = (propId: PropWeaponId) => {
+    if (!modelRigValid) return;
     recordBeforeMutate();
     setEquippedProp(propId);
     const engine = engineRef.current;
     if (!engine) return;
     engine.setEquippedProp(propId);
-    setSockets(engine.sockets.exportSocketDefs());
+    const nextSockets = socketDefsToSockets(engine.sockets.exportSocketDefs());
+    setProject((prev) => ({
+      ...prev,
+      character: { ...prev.character, sockets: nextSockets },
+    }));
     setHasPropWarning(engine.sockets.getHasPropWarning());
-    setSelectedSocketName(null);
+    setSocketWarning(engine.sockets.getWarningMessage());
   };
 
   const handleSelectSocket = (name: string | null) => {
-    setSelectedSocketName(name);
+    setProject((prev) => ({
+      ...prev,
+      selectedSocketId: name,
+    }));
     engineRef.current?.selectSocketForGizmo(name, gizmoMode);
   };
 
@@ -502,11 +649,18 @@ export function App() {
   };
 
   const handleRebindSocketBone = (socketName: string, boneName: string) => {
+    if (!modelRigValid) return;
     recordBeforeMutate();
     const engine = engineRef.current;
     if (!engine) return;
     engine.sockets.rebindSocketToBone(socketName, boneName);
-    setSockets(engine.sockets.exportSocketDefs());
+    const nextSockets = socketDefsToSockets(engine.sockets.exportSocketDefs());
+    setProject((prev) => ({
+      ...prev,
+      character: { ...prev.character, sockets: nextSockets },
+    }));
+    setHasPropWarning(engine.sockets.getHasPropWarning());
+    setSocketWarning(engine.sockets.getWarningMessage());
   };
 
   const handleUpdateSocketTransform = (
@@ -515,13 +669,20 @@ export function App() {
     rot: [number, number, number]
   ) => {
     engineRef.current?.sockets.updateSocketTransform(socketName, pos, rot);
-    setSockets((prev) =>
-      prev.map((s) => (s.name === socketName ? { ...s, position: pos, rotation: rot } : s))
-    );
+    setProject((prev) => ({
+      ...prev,
+      character: {
+        ...prev.character,
+        sockets: prev.character.sockets.map((s) =>
+          s.name === socketName ? { ...s, offset: pos, rotation: rot } : s
+        ),
+      },
+    }));
   };
 
+  // Move & Hitbox Handlers
   const handleSelectMove = (moveId: string) => {
-    setSelectedMoveId(moveId);
+    setProject((prev) => ({ ...prev, selectedMoveId: moveId }));
     const move = moves.find((m) => m.id === moveId);
     if (move) {
       engineRef.current?.selectClip(move.animationName);
@@ -545,24 +706,26 @@ export function App() {
       lungeDistance: 0.4,
       hitboxes: [],
     };
-    setMoves((prev) => [...prev, nextMove]);
-    setSelectedMoveId(id);
+    const nextCombatMoves = [...moves, nextMove];
+    syncMovesAndBindingsToStore(nextCombatMoves, vfxBindings);
+    setProject((prev) => ({ ...prev, selectedMoveId: id }));
     engineRef.current?.selectClip(nextMove.animationName);
   };
 
   const handleDeleteMove = (moveId: string) => {
     recordBeforeMutate();
     const remaining = moves.filter((m) => m.id !== moveId);
-    setMoves(remaining);
-    setVfxBindings((prev) => prev.filter((b) => b.moveId !== moveId));
+    const nextBindings = vfxBindings.filter((b) => b.moveId !== moveId);
+    syncMovesAndBindingsToStore(remaining, nextBindings);
     if (selectedMoveId === moveId && remaining[0]) {
-      setSelectedMoveId(remaining[0].id);
+      setProject((prev) => ({ ...prev, selectedMoveId: remaining[0].id }));
       engineRef.current?.selectClip(remaining[0].animationName);
     }
   };
 
   const handleUpdateMove = (updated: CombatMoveDef) => {
-    setMoves((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    const nextMoves = moves.map((m) => (m.id === updated.id ? updated : m));
+    syncMovesAndBindingsToStore(nextMoves, vfxBindings);
     if (updated.id === selectedMoveId && updated.animationName !== playback.clipName) {
       engineRef.current?.selectClip(updated.animationName);
     }
@@ -587,28 +750,27 @@ export function App() {
       knockback: 2,
       hitStopMs: 60,
     };
-    setMoves((prev) =>
-      prev.map((m) => (m.id === moveId ? { ...m, hitboxes: [...m.hitboxes, hb] } : m))
+    const nextMoves = moves.map((m) =>
+      m.id === moveId ? { ...m, hitboxes: [...m.hitboxes, hb] } : m
     );
+    syncMovesAndBindingsToStore(nextMoves, vfxBindings);
   };
 
   const handleUpdateHitbox = (moveId: string, hb: CombatHitboxDef) => {
-    setMoves((prev) =>
-      prev.map((m) =>
-        m.id === moveId
-          ? { ...m, hitboxes: m.hitboxes.map((x) => (x.id === hb.id ? hb : x)) }
-          : m
-      )
+    const nextMoves = moves.map((m) =>
+      m.id === moveId
+        ? { ...m, hitboxes: m.hitboxes.map((x) => (x.id === hb.id ? hb : x)) }
+        : m
     );
+    syncMovesAndBindingsToStore(nextMoves, vfxBindings);
   };
 
   const handleDeleteHitbox = (moveId: string, hbId: string) => {
     recordBeforeMutate();
-    setMoves((prev) =>
-      prev.map((m) =>
-        m.id === moveId ? { ...m, hitboxes: m.hitboxes.filter((x) => x.id !== hbId) } : m
-      )
+    const nextMoves = moves.map((m) =>
+      m.id === moveId ? { ...m, hitboxes: m.hitboxes.filter((x) => x.id !== hbId) } : m
     );
+    syncMovesAndBindingsToStore(nextMoves, vfxBindings);
   };
 
   const handleQuickAttachVfx = () => {
@@ -616,20 +778,21 @@ export function App() {
     recordBeforeMutate();
     const preset = vfxPresets.find((p) => p.id === selectedPresetId) ?? vfxPresets[0];
     const id = `bind_${Date.now().toString(36)}`;
-    const newBinding: VfxBinding = {
+    const newBinding = {
       id,
       presetId: preset.id,
       moveId: activeMove.id,
-      trigger: 'timeline',
+      trigger: 'timeline' as const,
       time: Number(playback.currentTime.toFixed(3)),
       socket: preset.type === 'weapon_ribbon' ? 'socket_weapon_base' : 'socket_weapon_tip',
       socketTip: preset.type === 'weapon_ribbon' ? 'socket_weapon_tip' : undefined,
-      offset: [0, 0, 0],
-      rotation: [0, 0, 0],
+      offset: [0, 0, 0] as [number, number, number],
+      rotation: [0, 0, 0] as [number, number, number],
     };
-    setVfxBindings((prev) => [...prev, newBinding]);
+    syncMovesAndBindingsToStore(moves, [...vfxBindings, newBinding]);
     setSelectedBindingId(id);
-    setActiveTab('vfx');
+    setActiveStep('items_moves');
+    setStep4SubTab('vfx');
   };
 
   const handleDuplicateBinding = (id: string) => {
@@ -637,8 +800,8 @@ export function App() {
     if (!src) return;
     recordBeforeMutate();
     const copyId = `bind_${Date.now().toString(36)}`;
-    setVfxBindings((prev) => [
-      ...prev,
+    syncMovesAndBindingsToStore(moves, [
+      ...vfxBindings,
       { ...src, id: copyId, time: Number((src.time + 0.08).toFixed(3)) },
     ]);
     setSelectedBindingId(copyId);
@@ -646,14 +809,80 @@ export function App() {
 
   const handleTogglePlaytest = () => {
     const engine = engineRef.current;
-    if (!engine) return;
+    if (!engine || (!inPlaytest && !modelRigValid)) return;
     if (inPlaytest) {
       engine.exitPlaytest();
       setInPlaytest(false);
     } else {
-      setSelectedSocketName(null);
+      // Build keyboard -> CombatInputType mapping from project.inputBindings + moves
+      const keyMap: Record<string, 'light' | 'heavy' | 'dash'> = {};
+      for (const b of project.inputBindings) {
+        const linkedMove = project.moves.find((m) => m.triggerParamId === b.paramId);
+        if (!linkedMove) continue;
+        const normalizedKey = b.key.trim().toUpperCase();
+        const code =
+          normalizedKey === 'SPACE'
+            ? 'Space'
+            : normalizedKey.length === 1
+              ? `Key${normalizedKey}`
+              : b.key;
+        keyMap[code] = linkedMove.inputKind;
+      }
+      engine.setPlaytestKeyInputMap(keyMap);
+      setProject((prev) => ({ ...prev, selectedSocketId: null }));
       engine.enterPlaytest();
       setInPlaytest(true);
+    }
+  };
+
+  const handleExportProjectV2 = () => {
+    const pkg = buildProjectPackageV2(project);
+    const json = JSON.stringify(pkg, null, 2);
+    triggerDownload(
+      new Blob([json], { type: 'application/json' }),
+      `${project.character.name || 'character'}.v2.combat.json`
+    );
+    setStatusNotice(`Đã xuất gói đầy đủ schemaVersion 2 (${project.character.name}.v2.combat.json).`);
+  };
+
+  const handleImportProjectV2 = async (file: File) => {
+    try {
+      const parsed = JSON.parse(await file.text());
+      const res = validateAndImportProjectPackageV2(parsed);
+      if (!res.valid || !res.pkg) {
+        setImportReport({ errors: res.errors, warnings: res.warnings });
+        setStatusNotice(`Từ chối file lỗi: ${res.errors[0]}`);
+        return;
+      }
+      recordBeforeMutate();
+      const pkg = res.pkg;
+      setProject((prev) => ({
+        ...prev,
+        schemaVersion: pkg.schemaVersion,
+        character: pkg.character,
+        clips: pkg.clips,
+        animator: pkg.animator,
+        items: pkg.items ?? [],
+        moves: pkg.moves,
+        inputBindings: pkg.inputBindings ?? [],
+        vfxPresets: pkg.vfxPresets ?? prev.vfxPresets,
+        vfxBindings: pkg.vfxBindings ?? prev.vfxBindings,
+        animationSkills: pkg.animationSkills ?? prev.animationSkills,
+        boneNaming: pkg.boneNaming ?? prev.boneNaming,
+        selectedClipId: pkg.clips[0]?.id ?? null,
+        selectedMoveId: pkg.moves[0]?.id ?? null,
+        selectedItemId: pkg.items?.[0]?.id ?? null,
+      }));
+      engineRef.current?.applySocketDefs(
+        socketsToSocketDefs(pkg.character.sockets, pkg.boneNaming ?? 'default')
+      );
+      setImportReport({ errors: [], warnings: res.warnings });
+      setStatusNotice(`Đã nhập thành công gói v2 (${file.name}).`);
+    } catch (err) {
+      setImportReport({
+        errors: [`Không thể đọc JSON v2: ${(err as Error).message}`],
+        warnings: [],
+      });
     }
   };
 
@@ -669,6 +898,7 @@ export function App() {
       vfxBindings,
       includeMirroredMoves,
       selectedClipNames: selectedExportClips,
+      animationSkills,
     });
     const validation = validateForExport(
       file,
@@ -754,13 +984,14 @@ export function App() {
 
       const imported = parsed as CombatFile;
       recordBeforeMutate();
-      setSockets(imported.sockets);
-      setMoves(imported.moves);
-      setVfxPresets(imported.vfxPresets);
-      setVfxBindings(imported.vfxBindings);
+      setProject((prev) =>
+        applyLegacyCombatFileV1(prev, {
+          ...imported,
+          animationSkills: sanitizeProjectAnimationSkills(imported.animationSkills),
+        })
+      );
       engine.applySocketDefs(imported.sockets);
       if (imported.moves[0]) {
-        setSelectedMoveId(imported.moves[0].id);
         engine.selectClip(imported.moves[0].animationName);
       }
       setImportReport({
@@ -781,19 +1012,57 @@ export function App() {
     if (!engine) return;
     try {
       const info = await engine.importGlbFile(file);
-      const clips = info.clips.map((c) => ({
-        name: normalizeClipName(c.name),
-        duration: c.duration,
-      }));
-      setCharacterName(info.characterName);
-      setAvailableClips(clips);
-      setSelectedExportClips(clips.map((c) => c.name));
+      const metrics = engine.getCharacterMetrics();
+      const boneHash = info.boneNames.length > 0 ? computeBoneMapHash(info.boneNames) : '';
+      const importedSockets = info.rigValid
+        ? socketDefsToSockets(engine.sockets.exportSocketDefs())
+        : [];
+      const newClips: AnimClip[] = info.clips.map((c) =>
+        threeClipToAnimClip(c, projectRef.current.character.id, boneHash, 'imported')
+      );
+
       setBoneNames(info.boneNames);
-      setSockets(engine.sockets.exportSocketDefs());
+      setBoneHierarchy(engine.getBoneHierarchy());
+      setSelectedExportClips(newClips.map((c) => c.name));
+
+      setProject((prev) => ({
+        ...prev,
+        character: {
+          ...prev.character,
+          name: info.characterName,
+          modelRef: file.name,
+          normalize: { scale: metrics.normalizeScale, offset: metrics.normalizeOffset },
+          rig: info.rigValid
+            ? { boneCount: info.boneNames.length, boneMapHash: boneHash, template: 'imported' }
+            : null,
+          hitbox: metrics.capsule,
+          sockets: importedSockets,
+          status: info.rigValid ? 'ready' : 'raw',
+          needsCheck: false,
+        },
+        clips: info.rigValid ? newClips : [],
+        animator: info.rigValid
+          ? buildSampleAnimator(prev.character.id, newClips)
+          : { ...prev.animator, states: [], transitions: [], defaultStateId: '' },
+      }));
+
+      setHasPropWarning(engine.sockets.getHasPropWarning());
+      setSocketWarning(
+        info.rigValid
+          ? engine.sockets.getWarningMessage()
+          : 'Model chưa có rig. Hãy chạy Auto-Rig hoặc Rig Editor.'
+      );
+      if (!info.rigValid) {
+        setActiveStep('character');
+        setInspectorOpen(true);
+        setPlayback((prev) => ({ ...prev, isPlaying: false }));
+      }
       setStatusNotice(
-        info.detectedSockets.length > 0
-          ? `Đã nạp ${file.name} và phát hiện ${info.detectedSockets.length} socket_* có sẵn. Bạn có thể nạp thêm .combat.json tương ứng.`
-          : `Đã nạp ${file.name} và tự động khởi tạo socket cho skeleton mới.`
+        info.warning
+          ? info.warning
+          : info.detectedSockets.length > 0
+            ? `Đã nạp ${file.name} và phát hiện ${info.detectedSockets.length} socket_* có sẵn.`
+            : `Đã nạp ${file.name} và tự động khởi tạo socket cho skeleton mới.`
       );
     } catch (err) {
       setImportReport({
@@ -812,50 +1081,130 @@ export function App() {
     setWizardAwaitingConfirm(false);
     try {
       const report = await engine.stageModelForAutoRig(file);
+      const metrics = engine.getCharacterMetrics();
+      setProject((prev) => ({
+        ...prev,
+        character: {
+          ...prev.character,
+          name: report.modelName,
+          modelRef: file === 'sample' ? 'Unrigged_Knight_Mesh.glb' : file.name,
+          normalize: { scale: metrics.normalizeScale, offset: metrics.normalizeOffset },
+          rig: null,
+          hitbox: metrics.capsule,
+          sockets: [],
+          status: 'raw',
+        },
+      }));
+      setHasPropWarning(false);
+      setSocketWarning('Model chưa có rig. Hãy chạy Auto-Rig hoặc Rig Editor.');
+      setSelectedExportClips([]);
+      setPlayback((prev) => ({ ...prev, isPlaying: false }));
+      setActiveStep('character');
+      setInspectorOpen(true);
       setRigAnalysis(report);
       setRigStep('LoadModel');
     } catch (err) {
       engine.cancelStagedAutoRig();
+      const hasRig = engine.hasValidRig();
+      const restoredSockets = hasRig ? socketDefsToSockets(engine.sockets.exportSocketDefs()) : [];
+      setProject((prev) => ({
+        ...prev,
+        character: {
+          ...prev.character,
+          sockets: restoredSockets,
+          status: hasRig ? 'ready' : 'raw',
+        },
+      }));
+      setHasPropWarning(engine.sockets.getHasPropWarning());
+      setSocketWarning(engine.sockets.getWarningMessage());
       setRigError(`Không thể đọc mô hình: ${(err as Error).message}`);
     }
   };
 
-  const finalizeAutoRig = () => {
+  const finalizeAutoRig = (useExistingSkeleton = false) => {
     const engine = engineRef.current;
     if (!engine) return;
     try {
       setRigStep('WeightSkin');
-      const res = engine.executeAutoRig(rigSkeletonType);
+      const res = engine.executeAutoRig(rigSkeletonType, useExistingSkeleton, {
+        templateId: rigTemplateId,
+        extras: rigExtras,
+        headStiffness: rigHeadStiffness,
+      });
+      if (!res.summary.valid) {
+        throw new Error(res.summary.blockingIssues?.join(' ') || 'Kiểm tra chất lượng rig thất bại.');
+      }
+      const metrics = engine.getCharacterMetrics();
+      const boneHash = computeBoneMapHash(res.boneNames);
+      const nextSockets = socketDefsToSockets(engine.sockets.exportSocketDefs());
+      const newClips = res.clips.map((c) =>
+        threeClipToAnimClip(c, projectRef.current.character.id, boneHash, 'imported')
+      );
+
       setRigStep('BindPose');
       setWizardAwaitingConfirm(false);
       setRigSummary(res.summary);
-      setCharacterName(res.characterName);
       setBoneNames(res.boneNames);
       setBoneHierarchy(engine.getBoneHierarchy());
-      const clipInfos = res.clips.map((c) => ({
-        name: normalizeClipName(c.name),
-        duration: c.duration,
-      }));
-      setAvailableClips(clipInfos);
-      setSelectedExportClips(clipInfos.map((c) => c.name));
-      setSockets(engine.sockets.exportSocketDefs());
+      setSelectedExportClips(newClips.map((c) => c.name));
+      setHasPropWarning(engine.sockets.getHasPropWarning());
+      setSocketWarning(engine.sockets.getWarningMessage());
+
+      setProject((prev) =>
+        applyRigChangeToProject(prev, {
+          characterName: res.characterName,
+          rig: {
+            boneCount: res.summary.boneCount,
+            boneMapHash: boneHash,
+            template: useExistingSkeleton ? 'existing' : rigTemplateId,
+          },
+          sockets: nextSockets,
+          hitbox: metrics.capsule,
+          newClips,
+        })
+      );
+
       setAuthoredClip(
         createAuthoredClipFromBindPose('Custom_Slash_1', 60, engine.poseController.getBindPose())
       );
       animUndoRef.current.clear();
       setStatusNotice(
-        `Auto-Rig hoàn tất (${res.summary.boneCount} xương, ${res.summary.skinnedMeshCount} mesh đã skin).`
+        `${useExistingSkeleton ? 'Đã dùng skeleton có sẵn' : 'Auto-Rig hoàn tất'} (${res.summary.boneCount} xương, ${res.summary.skinnedMeshCount} mesh đã skin).`
       );
     } catch (err) {
       engine.cancelStagedAutoRig();
+      const hasRig = engine.hasValidRig();
       setRigStep(null);
+      setProject((prev) => ({
+        ...prev,
+        character: {
+          ...prev.character,
+          status: hasRig ? 'rigged' : 'raw',
+        },
+      }));
+      setHasPropWarning(engine.sockets.getHasPropWarning());
+      setSocketWarning(engine.sockets.getWarningMessage());
       setRigError(`Auto-Rig thất bại (đã khôi phục bước trước): ${(err as Error).message}`);
     }
   };
 
   const handleStartAutoRig = () => {
     if (rigAnalysis && rigAnalysis.blockingIssues.length > 0) return;
+    if (rigSkeletonType === 'none') {
+      setRigError('Chưa chọn template. Hãy chọn template hoặc dùng skeleton có sẵn.');
+      return;
+    }
     setRigError(null);
+    try {
+      engineRef.current?.previewAutoRigSkeleton(rigSkeletonType, {
+        templateId: rigSkeletonType === 'human' ? rigTemplateId : undefined,
+        extras: rigExtras,
+        headStiffness: rigHeadStiffness,
+      });
+    } catch (error) {
+      setRigError(error instanceof Error ? error.message : 'Không dựng được skeleton mẫu.');
+      return;
+    }
     setRigStep('LoadSkeleton');
     if (guidedWizardMode) {
       setRigStep('EditSkeleton');
@@ -943,18 +1292,41 @@ export function App() {
     });
   };
 
+  const registerSavedClipInStore = (
+    threeClip: import('three').AnimationClip,
+    source: 'ai' | 'imported' | 'manual',
+    aiMeta?: AnimClip['aiMeta']
+  ) => {
+    const boneHash = projectRef.current.character.rig?.boneMapHash ?? '';
+    const storeClip = threeClipToAnimClip(
+      threeClip,
+      projectRef.current.character.id,
+      boneHash,
+      source,
+      { aiMeta }
+    );
+    setProject((prev) => {
+      const idx = prev.clips.findIndex(
+        (c) => normalizeClipName(c.name) === normalizeClipName(storeClip.name)
+      );
+      const nextClips =
+        idx >= 0
+          ? prev.clips.map((c, i) => (i === idx ? { ...storeClip, id: c.id } : c))
+          : [...prev.clips, storeClip];
+      return { ...prev, clips: nextClips, selectedClipId: storeClip.id };
+    });
+    setSelectedExportClips((prev) =>
+      prev.includes(threeClip.name) ? prev : [...prev, threeClip.name]
+    );
+  };
+
   const handleSaveAuthoredClipToLibrary = () => {
     const engine = engineRef.current;
     if (!engine) return;
     const threeClip = buildThreeAnimationClip(authoredClip);
-    const updatedList = engine.saveAuthoredClipToLibrary(threeClip);
-    setAvailableClips(updatedList);
-    setSelectedExportClips((prev) =>
-      prev.includes(threeClip.name) ? prev : [...prev, threeClip.name]
-    );
-    setStatusNotice(
-      `Đã lưu "${threeClip.name}" vào thư viện Clip! Có thể chọn trong Moves & Hitboxes hoặc Export GLB.`
-    );
+    engine.saveAuthoredClipToLibrary(threeClip);
+    registerSavedClipInStore(threeClip, 'manual');
+    setStatusNotice(`Đã lưu "${threeClip.name}" vào thư viện Clip!`);
   };
 
   const handleExportAnimJson = () => {
@@ -1006,12 +1378,12 @@ export function App() {
     setPoseFrame(0);
     setPosePlaying(true);
     const engine = engineRef.current;
-    if (engine && activeTab === 'animate') {
+    if (engine && activeStep === 'animation') {
       engine.setAuthoredPreview(buildThreeAnimationClip(clip), true, 0);
     }
   };
 
-  const handleAcceptAiClip = (clip: AuthoredClip, saveToLibrary = false) => {
+  const handleAcceptAiClip = (clip: AuthoredClip, saveToLibrary = false, keepAiPanel = false) => {
     const engine = engineRef.current;
     setPreviewClipOverride(null);
     setPosePlaying(false);
@@ -1022,14 +1394,15 @@ export function App() {
       engine.setAuthoredPreview(threeClip, false, 0);
       engine.poseController.applyPoseSnapshot(sampleAuthoredClipAtFrame(clip, 0));
       if (saveToLibrary) {
-        const updatedList = engine.saveAuthoredClipToLibrary(threeClip);
-        setAvailableClips(updatedList);
-        setSelectedExportClips((prev) =>
-          prev.includes(threeClip.name) ? prev : [...prev, threeClip.name]
-        );
+        engine.saveAuthoredClipToLibrary(threeClip);
+        registerSavedClipInStore(threeClip, 'ai', {
+          prompt: clip.name,
+          createdAt: new Date().toISOString(),
+          state: 'accepted',
+        });
       }
     }
-    setPoseRightTab('manual');
+    if (!keepAiPanel) setPoseRightTab('manual');
     setStatusNotice(
       saveToLibrary
         ? `Đã chấp nhận và lưu "${clip.name}" vào thư viện Clip.`
@@ -1058,24 +1431,21 @@ export function App() {
     const engine = engineRef.current;
     recordBeforeMutate();
 
-    // Ensure clip exists in library if analyzed from currentAuthoredClip
     if (engine) {
       const targetNorm = normalizeClipName(draft.moveDraft.animationName);
       const existsInLib = engine.getClips().some((c) => normalizeClipName(c.name) === targetNorm);
       if (!existsInLib && normalizeClipName(authoredClip.name) === targetNorm) {
         const threeClip = buildThreeAnimationClip(authoredClip);
-        const updatedList = engine.saveAuthoredClipToLibrary(threeClip);
-        setAvailableClips(updatedList);
-        setSelectedExportClips((prev) =>
-          prev.includes(threeClip.name) ? prev : [...prev, threeClip.name]
-        );
+        engine.saveAuthoredClipToLibrary(threeClip);
+        registerSavedClipInStore(threeClip, 'ai');
       }
     }
 
     const appliedMove = draft.moveDraft;
+    let nextCombatMoves = moves;
+    let nextBindings = vfxBindings;
     if (mode === 'all' || mode === 'move_only') {
-      setMoves((prev) => [...prev, appliedMove]);
-      setSelectedMoveId(appliedMove.id);
+      nextCombatMoves = [...moves, appliedMove];
       engine?.selectClip(appliedMove.animationName);
     }
     if (mode === 'all' || mode === 'vfx_only') {
@@ -1086,7 +1456,11 @@ export function App() {
         id: `${b.id}_${Date.now().toString(36)}_${idx}`,
         moveId: targetMoveId,
       }));
-      setVfxBindings((prev) => [...prev, ...stampedBindings]);
+      nextBindings = [...vfxBindings, ...stampedBindings];
+    }
+    syncMovesAndBindingsToStore(nextCombatMoves, nextBindings);
+    if (mode === 'all' || mode === 'move_only') {
+      setProject((prev) => ({ ...prev, selectedMoveId: appliedMove.id }));
     }
     setCombatDraft(null);
     setStatusNotice(
@@ -1098,56 +1472,290 @@ export function App() {
     );
   };
 
+  // === STAGE 2: ANIMATION LIBRARY & AI DRAFTS ===
+  const handlePreviewStoreClip = (clip: AnimClip) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (
+      clip.aiMeta?.state === 'draft' &&
+      clip.tracks &&
+      typeof clip.tracks === 'object' &&
+      'bones' in (clip.tracks as object)
+    ) {
+      const threeClip = buildThreeAnimationClip(clip.tracks as AuthoredClip);
+      threeClip.name = clip.name;
+      engine.saveAuthoredClipToLibrary(threeClip);
+      engine.selectClipWithOptions(threeClip.name, { loop: clip.loop, speed: clip.speed });
+      engine.setPlaying(true);
+      return;
+    }
+    engine.selectClipWithOptions(clip.name, { loop: clip.loop, speed: clip.speed });
+    engine.setPlaying(true);
+  };
+
+  const handleRenameStoreClip = (clipId: string, nextNameRaw: string) => {
+    const nextName = normalizeClipName(nextNameRaw);
+    if (!nextName) return;
+    const target = project.clips.find((c) => c.id === clipId);
+    if (!target) return;
+    if (project.clips.some((c) => c.id !== clipId && normalizeClipName(c.name) === nextName)) {
+      setStatusNotice(`Tên clip "${nextName}" đã tồn tại.`);
+      return;
+    }
+    recordBeforeMutate();
+    engineRef.current?.renameClipInLibrary(target.name, nextName);
+    setProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) => (c.id === clipId ? { ...c, name: nextName } : c)),
+    }));
+    setSelectedExportClips((prev) => prev.map((n) => (n === target.name ? nextName : n)));
+    setStatusNotice(`Đã đổi tên clip "${target.name}" → "${nextName}".`);
+  };
+
+  const handleDuplicateStoreClip = (clipId: string) => {
+    const src = project.clips.find((c) => c.id === clipId);
+    if (!src) return;
+    let suffix = 2;
+    let candidate = `${src.name}_copy`;
+    while (project.clips.some((c) => normalizeClipName(c.name) === candidate)) {
+      candidate = `${src.name}_copy_${suffix++}`;
+    }
+    recordBeforeMutate();
+    engineRef.current?.duplicateClipInLibrary(src.name, candidate);
+    const cloned: AnimClip = {
+      ...structuredClone(src),
+      id: `clip_${candidate}_${Date.now().toString(36)}`,
+      name: candidate,
+    };
+    setProject((prev) => ({
+      ...prev,
+      clips: [...prev.clips, cloned],
+      selectedClipId: cloned.id,
+    }));
+    setSelectedExportClips((prev) => [...prev, candidate]);
+    setStatusNotice(`Đã nhân đôi thành "${candidate}".`);
+  };
+
+  const handleTrimStoreClip = (clipId: string, startSec: number, endSec: number) => {
+    const target = project.clips.find((c) => c.id === clipId);
+    const engine = engineRef.current;
+    if (!target || !engine) return;
+    const trimmedThree = engine.trimClipInLibrary(target.name, startSec, endSec);
+    if (!trimmedThree) return;
+    recordBeforeMutate();
+    setProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) =>
+        c.id === clipId
+          ? {
+              ...c,
+              duration: Number(trimmedThree.duration.toFixed(4)),
+              tracks: serializeThreeClipTracks(trimmedThree),
+            }
+          : c
+      ),
+    }));
+    engine.selectClipWithOptions(trimmedThree.name, { loop: target.loop, speed: target.speed });
+    setStatusNotice(`Đã cắt "${target.name}" còn ${trimmedThree.duration.toFixed(2)}s.`);
+  };
+
+  const handleDeleteStoreClipImmediate = (clipId: string) => {
+    const target = project.clips.find((c) => c.id === clipId);
+    if (!target) return;
+    recordBeforeMutate();
+    engineRef.current?.deleteClipFromLibrary(target.name);
+    setProject((prev) => ({
+      ...prev,
+      clips: prev.clips.filter((c) => c.id !== clipId),
+      selectedClipId:
+        prev.selectedClipId === clipId
+          ? prev.clips.find((c) => c.id !== clipId)?.id ?? null
+          : prev.selectedClipId,
+    }));
+    setSelectedExportClips((prev) => prev.filter((n) => n !== target.name));
+    setStatusNotice(`Đã xóa clip "${target.name}".`);
+  };
+
+  const handleDeleteStoreClipSafe = (
+    clipId: string,
+    resolution: { mode: 'replace'; replacementClipId: string } | { mode: 'detach' }
+  ) => {
+    const target = project.clips.find((c) => c.id === clipId);
+    if (!target) return;
+    recordBeforeMutate();
+    engineRef.current?.deleteClipFromLibrary(target.name);
+    setProject((prev) => deleteClipWithResolution(prev, clipId, resolution));
+    setSelectedExportClips((prev) => prev.filter((n) => n !== target.name));
+    setStatusNotice(
+      resolution.mode === 'replace'
+        ? `Đã thay thế và xóa clip "${target.name}".`
+        : `Đã xóa "${target.name}" và gỡ khỏi các State/Move liên quan.`
+    );
+  };
+
+  const handleImportExternalClipFile = async (file: File) => {
+    const engine = engineRef.current;
+    if (!engine) throw new Error('Engine chưa sẵn sàng.');
+    const res = await engine.importExternalClipFile(file);
+    const boneHash = projectRef.current.character.rig?.boneMapHash ?? '';
+    const charId = projectRef.current.character.id;
+    const importedClips: AnimClip[] = res.clips.map((c) =>
+      threeClipToAnimClip(c, charId, boneHash, 'imported')
+    );
+
+    recordBeforeMutate();
+    setProject((prev) => {
+      const merged = [...prev.clips];
+      for (const ic of importedClips) {
+        const idx = merged.findIndex(
+          (c) => normalizeClipName(c.name) === normalizeClipName(ic.name)
+        );
+        if (idx >= 0) merged[idx] = { ...ic, id: merged[idx].id };
+        else merged.push(ic);
+      }
+      return {
+        ...prev,
+        clips: merged,
+        selectedClipId: importedClips[0]?.id ?? prev.selectedClipId,
+      };
+    });
+    setSelectedExportClips((prev) => {
+      const next = new Set(prev);
+      importedClips.forEach((c) => next.add(c.name));
+      return Array.from(next);
+    });
+    if (importedClips[0]) {
+      engine.selectClipWithOptions(importedClips[0].name, {
+        loop: importedClips[0].loop,
+        speed: importedClips[0].speed,
+      });
+    }
+    setStatusNotice(
+      `Đã nhập ${importedClips.length} clip (${res.matchedTracks}/${res.totalTracks} track khớp).`
+    );
+    return {
+      matchedTracks: res.matchedTracks,
+      totalTracks: res.totalTracks,
+      clipNames: importedClips.map((c) => c.name),
+      warnings: res.warnings,
+    };
+  };
+
+  const handleCreateAiDraft = (authored: AuthoredClip, prompt: string) => {
+    const norm = normalizeClipName(authored.name) || `AI_Clip_${Date.now().toString(36)}`;
+    const draftId = `draft_${Date.now().toString(36)}`;
+    const draftClip: AnimClip = {
+      id: draftId,
+      name: norm,
+      characterId: projectRef.current.character.id,
+      boneMapHash: projectRef.current.character.rig?.boneMapHash ?? '',
+      source: 'ai',
+      aiMeta: {
+        prompt,
+        createdAt: new Date().toISOString(),
+        state: 'draft',
+      },
+      duration: Number((authored.lengthFrames / 30).toFixed(4)),
+      fps: 30,
+      loop: isClipLooped(authored),
+      speed: 1,
+      tags: ['ai', isClipLooped(authored) ? 'loop' : 'action'],
+      events: [],
+      tracks: authored,
+    };
+    setProject((prev) => ({
+      ...prev,
+      aiDrafts: [draftClip, ...prev.aiDrafts],
+    }));
+  };
+
+  const handleAcceptAiDraft = (draftId: string) => {
+    const draft = project.aiDrafts.find((d) => d.id === draftId);
+    const engine = engineRef.current;
+    if (!draft || !engine) return;
+    recordBeforeMutate();
+    const authored = draft.tracks as AuthoredClip;
+    const threeClip = buildThreeAnimationClip({ ...authored, name: draft.name });
+    engine.saveAuthoredClipToLibrary(threeClip);
+
+    const acceptedClip: AnimClip = {
+      ...draft,
+      id: `clip_${draft.name}_${Date.now().toString(36)}`,
+      aiMeta: draft.aiMeta ? { ...draft.aiMeta, state: 'accepted' } : undefined,
+      tracks: serializeThreeClipTracks(threeClip),
+    };
+    setProject((prev) => ({
+      ...prev,
+      aiDrafts: prev.aiDrafts.filter((d) => d.id !== draftId),
+      clips: [...prev.clips.filter((c) => normalizeClipName(c.name) !== acceptedClip.name), acceptedClip],
+      selectedClipId: acceptedClip.id,
+    }));
+    setSelectedExportClips((prev) =>
+      prev.includes(acceptedClip.name) ? prev : [...prev, acceptedClip.name]
+    );
+    engine.selectClipWithOptions(acceptedClip.name, {
+      loop: acceptedClip.loop,
+      speed: acceptedClip.speed,
+    });
+    setStatusNotice(`Đã chấp nhận "${acceptedClip.name}" vào Animation Library.`);
+  };
+
+  const handleDiscardAiDraft = (draftId: string) => {
+    setProject((prev) => ({
+      ...prev,
+      aiDrafts: prev.aiDrafts.filter((d) => d.id !== draftId),
+    }));
+    setStatusNotice('Đã bỏ bản nháp AI.');
+  };
+
+  // Validation drawer navigation handler
+  const handleJumpToIssue = (issue: ValidationIssueItem) => {
+    const gate = gates[issue.targetStep];
+    if (!gate.unlocked) {
+      setStatusNotice(gate.reason ?? 'Cần hoàn thành bước trước đó.');
+      return;
+    }
+    setActiveStep(issue.targetStep);
+    setInspectorOpen(true);
+    setValidationOpen(false);
+    if (issue.targetStep === 'animation' && issue.targetEntityId) {
+      setAnimManualComposerOpen(false);
+      setProject((prev) => ({ ...prev, selectedClipId: issue.targetEntityId! }));
+    }
+    if (issue.targetStep === 'items_moves' && issue.targetEntityId) {
+      if (issue.targetEntityId.startsWith('move_')) {
+        setStep4SubTab('moves');
+        setProject((prev) => ({ ...prev, selectedMoveId: issue.targetEntityId! }));
+      } else {
+        setStep4SubTab('sockets');
+      }
+    }
+  };
+
   const canUndoCurrent =
-    activeTab === 'animate' ? animUndoRef.current.canUndo() : undoCount > 0;
+    activeStep === 'animation' && animManualComposerOpen
+      ? animUndoRef.current.canUndo()
+      : undoCount > 0;
   const canRedoCurrent =
-    activeTab === 'animate' ? animUndoRef.current.canRedo() : redoCount > 0;
+    activeStep === 'animation' && animManualComposerOpen
+      ? animUndoRef.current.canRedo()
+      : redoCount > 0;
 
   return (
     <div className="flex flex-col w-screen h-screen bg-[#0d0f13] text-slate-100 overflow-hidden">
-      {/* Top Bar Contract: Brand wordmark — Nav Tabs — Primary CTA */}
-      <header className="h-12 shrink-0 flex items-center justify-between gap-6 px-4 bg-[#12151c] border-b border-slate-800/90">
+      {/* Top Bar: Brand — Global Actions (Kiểm tra, Xuất/Nhập, Undo/Redo, Playtest) */}
+      <header className="h-11 shrink-0 flex items-center justify-between gap-4 px-4 bg-[#12151c] border-b border-slate-800/90">
         <div className="font-display text-base font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0">
           BladeForge Combat Studio
         </div>
 
-        <nav className="flex items-center gap-5 text-xs font-medium overflow-x-auto">
-          {(
-            [
-              ['rig', 'Auto-Rig nhanh'],
-              ['animate', 'Tạo Animation'],
-              ['sockets', 'Sockets & Vũ khí'],
-              ['moves', 'Moves & Hitboxes'],
-              ['vfx', 'VFX Studio'],
-              ['export', 'Xuất / Nhập'],
-            ] as const
-          ).map(([tabId, label]) => (
-            <button
-              key={tabId}
-              type="button"
-              disabled={inPlaytest}
-              onClick={() => {
-                setActiveTab(tabId);
-                setInspectorOpen(true);
-              }}
-              className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors disabled:opacity-40 ${
-                activeTab === tabId
-                  ? 'border-amber-500 text-amber-300'
-                  : 'border-transparent text-slate-400 hover:text-slate-100'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </nav>
-
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             disabled={!canUndoCurrent || inPlaytest}
             data-undo-version={animUndoVersion}
             onClick={() => {
-              if (activeTab === 'animate') {
+              if (activeStep === 'animation' && animManualComposerOpen) {
                 const prev = animUndoRef.current.undo(authoredClip);
                 if (prev) {
                   setAuthoredClip(prev);
@@ -1169,7 +1777,7 @@ export function App() {
             type="button"
             disabled={!canRedoCurrent || inPlaytest}
             onClick={() => {
-              if (activeTab === 'animate') {
+              if (activeStep === 'animation' && animManualComposerOpen) {
                 const next = animUndoRef.current.redo(authoredClip);
                 if (next) {
                   setAuthoredClip(next);
@@ -1190,11 +1798,43 @@ export function App() {
 
           <button
             type="button"
+            disabled={inPlaytest}
+            onClick={() => setValidationOpen((v) => !v)}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium transition-colors ${
+              errorCount > 0
+                ? 'bg-red-500/15 border-red-500/50 text-red-200 hover:bg-red-500/20'
+                : warningCount > 0
+                  ? 'bg-amber-500/10 border-amber-500/40 text-amber-200 hover:bg-amber-500/20'
+                  : 'bg-[#181c26] border-slate-700 text-emerald-300 hover:bg-slate-800'
+            }`}
+          >
+            <CheckSquare className="w-3.5 h-3.5" />
+            <span>Kiểm tra toàn bộ</span>
+            {(errorCount > 0 || warningCount > 0) && (
+              <span className="font-mono-tabular text-[10px] px-1 rounded bg-black/30">
+                {errorCount}L/{warningCount}C
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={inPlaytest}
+            onClick={() => setExportModalOpen(true)}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#181c26] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 font-medium disabled:opacity-40"
+          >
+            <FileDown className="w-3.5 h-3.5" />
+            <span>Xuất / Nhập</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!modelRigValid && !inPlaytest}
             onClick={handleTogglePlaytest}
             className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded font-semibold text-xs whitespace-nowrap shrink-0 transition-colors ${
               inPlaytest
                 ? 'bg-red-500 hover:bg-red-400 text-white'
-                : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                : 'bg-amber-500 hover:bg-amber-400 text-slate-950 disabled:opacity-40'
             }`}
           >
             <Swords className="w-3.5 h-3.5" />
@@ -1202,6 +1842,20 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {/* 5-Stage Pipeline Bar */}
+      {!inPlaytest && (
+        <PipelineStepperBar
+          activeStep={activeStep}
+          gates={gates}
+          inPlaytest={inPlaytest}
+          onSelectStep={(step) => {
+            setActiveStep(step);
+            setInspectorOpen(true);
+          }}
+          onBlockedStepClick={(reason) => setStatusNotice(reason)}
+        />
+      )}
 
       {/* Main Studio Area */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
@@ -1221,7 +1875,11 @@ export function App() {
             className="flex-1 w-full h-full relative overflow-hidden"
           />
 
-          {/* WebGL Context Lost Fallback */}
+          {/* Subtle Viewport FPS badge */}
+          <div className="pointer-events-none absolute bottom-2 right-2 z-10 px-2 py-0.5 rounded bg-black/50 border border-slate-800/80 text-[10px] font-mono-tabular text-slate-400">
+            {viewportFps} FPS
+          </div>
+
           {contextLost && (
             <div className="absolute inset-0 bg-[#0d0f13] flex items-center justify-center z-30">
               <div className="text-sm text-amber-300">
@@ -1230,9 +1888,8 @@ export function App() {
             </div>
           )}
 
-          {/* Subtle Top-Left Notice */}
           {statusNotice && !inPlaytest && (
-            <div className="absolute top-3 left-3 z-10 flex items-center gap-3 px-3 py-1.5 rounded bg-[#12151c]/95 border border-slate-700/80 text-xs text-slate-200">
+            <div className="absolute top-3 left-3 z-10 flex items-center gap-3 px-3 py-1.5 rounded bg-[#12151c]/95 border border-slate-700/80 text-xs text-slate-200 max-w-[460px]">
               <span>{statusNotice}</span>
               <button
                 type="button"
@@ -1244,8 +1901,24 @@ export function App() {
             </div>
           )}
 
+          {!modelRigValid && !inPlaytest && (
+            <div className="absolute top-14 left-3 z-10 max-w-[380px] flex items-center gap-3 px-3 py-2 rounded bg-amber-950/90 border border-amber-700/70 text-xs text-amber-100">
+              <span>Cần rig trước khi tạo animation. Hãy chạy Auto-Rig hoặc dùng skeleton có sẵn.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveStep('character');
+                  setInspectorOpen(true);
+                }}
+                className="shrink-0 px-2 py-1 rounded bg-amber-500 text-slate-950 font-semibold"
+              >
+                Về Bước 1
+              </button>
+            </div>
+          )}
+
           {/* Collapse/Expand Inspector Button */}
-          {!inPlaytest && activeTab !== 'animate' && (
+          {!inPlaytest && !(activeStep === 'animation' && animManualComposerOpen) && (
             <button
               type="button"
               onClick={() => setInspectorOpen((v) => !v)}
@@ -1260,9 +1933,17 @@ export function App() {
             </button>
           )}
 
-          {/* Phase K & K+: Pose & Keyframe Animator Overlay */}
-          {!inPlaytest && activeTab === 'animate' && (
-            <PoseAnimatorOverlay
+          {/* Step 2: Manual Pose & Keyframe Composer Overlay */}
+          {!inPlaytest && activeStep === 'animation' && animManualComposerOpen && (
+            <>
+              <button
+                type="button"
+                onClick={() => setAnimManualComposerOpen(false)}
+                className="absolute top-3 left-64 z-20 px-3 py-1.5 rounded bg-[#12151c] hover:bg-slate-800 border border-emerald-500/50 text-xs font-semibold text-emerald-200 shadow-lg"
+              >
+                ← Quay lại Thư viện Animation
+              </button>
+              <PoseAnimatorOverlay
               boneHierarchy={boneHierarchy}
               selectedBoneName={selectedPoseBone}
               skeletonType={engineRef.current?.getSkeletonType() ?? 'human'}
@@ -1378,6 +2059,10 @@ export function App() {
                   skeletonType={engineRef.current?.getSkeletonType() ?? 'human'}
                   bindPose={engineRef.current?.poseController.getBindPose() ?? {}}
                   libraryClips={engineRef.current?.getClips() ?? []}
+                  animationSkills={animationSkills}
+                  onUpdateAnimationSkills={(skills) =>
+                    setProject((prev) => ({ ...prev, animationSkills: skills }))
+                  }
                   currentAuthoredClip={authoredClip}
                   boneNaming={boneNaming}
                   tipParentBoneName={tipSocket?.bone ?? 'hand_r'}
@@ -1391,17 +2076,27 @@ export function App() {
                 />
               }
             />
+            </>
           )}
 
-          {/* Playtest HUD Overlay (No backdrop-blur over WebGL) */}
+          {/* Playtest HUD Overlay */}
           {inPlaytest && (
             <>
-              <div className="absolute top-4 left-4 z-10 bg-[#12151c]/95 border border-slate-800 rounded p-3 space-y-2 min-w-[230px]">
+              <div className="absolute top-4 left-4 z-10 bg-[#12151c]/95 border border-slate-800 rounded p-3 space-y-2 min-w-[260px] max-w-[330px]">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Trạng thái</span>
+                  <span className="text-slate-400">State hiện tại</span>
                   <span className="font-mono-tabular font-semibold text-amber-300">
                     {playtestHud.state}
                     {playtestHud.activeMoveName ? ` · ${playtestHud.activeMoveName}` : ''}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-mono-tabular">
+                  <span className="text-slate-400">Frame: {playtestHud.currentFrame ?? 0}</span>
+                  <span className="text-red-300">
+                    Hitbox:{' '}
+                    {playtestHud.activeHitboxIds && playtestHud.activeHitboxIds.length > 0
+                      ? playtestHud.activeHitboxIds.join(', ')
+                      : 'Tắt'}
                   </span>
                 </div>
                 <div className="space-y-1">
@@ -1424,6 +2119,15 @@ export function App() {
                   <span>Combo: {playtestHud.comboCount} hit</span>
                   <span>Sát thương: {playtestHud.lastDamage}</span>
                 </div>
+                {playtestHud.recentTraceLogs && playtestHud.recentTraceLogs.length > 0 && (
+                  <div className="max-h-24 overflow-y-auto bg-[#0b0d12] border border-slate-800 rounded p-1.5 space-y-0.5">
+                    {playtestHud.recentTraceLogs.slice(0, 5).map((log, i) => (
+                      <div key={i} className="text-[10px] font-mono-tabular text-slate-300 leading-tight">
+                        {log}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() => engineRef.current?.resetPlaytestDummy()}
@@ -1446,14 +2150,15 @@ export function App() {
             </>
           )}
 
-          {/* Bottom Timeline Scrubber (Hidden during Playtest & PoseAnimate) */}
-          {!inPlaytest && activeTab !== 'animate' && (
+          {/* Bottom Timeline Scrubber */}
+          {!inPlaytest && !(activeStep === 'animation' && animManualComposerOpen) && (
             <TimelineBar
               clipName={playback.clipName}
               availableClips={availableClips}
               currentTime={playback.currentTime}
               duration={playback.duration}
               isPlaying={playback.isPlaying}
+              canPlay={modelRigValid}
               playbackSpeed={playbackSpeed}
               activeMove={activeMove}
               vfxBindings={vfxBindings}
@@ -1468,7 +2173,8 @@ export function App() {
               }}
               onSelectBinding={(id) => {
                 setSelectedBindingId(id);
-                setActiveTab('vfx');
+                setActiveStep('items_moves');
+                setStep4SubTab('vfx');
                 setInspectorOpen(true);
               }}
               onQuickAttachVfx={handleQuickAttachVfx}
@@ -1481,24 +2187,61 @@ export function App() {
           )}
         </div>
 
-        {/* Right Inspector Drawer: Phase R Auto-Rig or Combat/VFX/Export */}
-        {!inPlaytest && inspectorOpen && activeTab === 'rig' && (
+        {/* Step 1: Character & Auto-Rig Drawer */}
+        {!inPlaytest && inspectorOpen && activeStep === 'character' && (
           <AutoRigPanel
+            engine={engineRef.current}
+            boneHierarchy={boneHierarchy}
+            selectedRigBone={selectedRigBone}
+            onSelectRigBone={setSelectedRigBone}
+            onRigStructureChanged={() => {
+              const engine = engineRef.current;
+              if (!engine) return;
+              setBoneHierarchy(engine.getBoneHierarchy());
+              setBoneNames(engine.getBoneNames());
+            }}
+            characterStatus={project.character.status}
+            characterHitbox={project.character.hitbox}
+            characterNeedsCheck={project.character.needsCheck}
             analysis={rigAnalysis}
             skeletonType={rigSkeletonType}
+            rigTemplateId={rigTemplateId}
+            rigExtras={rigExtras}
+            rigHeadStiffness={rigHeadStiffness}
             currentStep={rigStep}
             wizardAwaitingConfirm={wizardAwaitingConfirm}
             guidedWizardMode={guidedWizardMode}
             rigSummary={rigSummary}
             errorMessage={rigError}
             onSelectSkeletonType={setRigSkeletonType}
+            onSelectRigTemplate={setRigTemplateId}
+            onSetRigHeadStiffness={setRigHeadStiffness}
+            onToggleRigExtra={(group, enabled) =>
+              setRigExtras((prev) => ({ ...prev, [group]: enabled }))
+            }
             onToggleGuidedWizard={setGuidedWizardMode}
             onImportRawModel={(f) => handleStageRawModel(f)}
             onLoadSampleUnrigged={() => handleStageRawModel('sample')}
             onStartAutoRig={handleStartAutoRig}
+            onUseExistingSkeleton={() => finalizeAutoRig(true)}
             onContinueWizard={finalizeAutoRig}
             onCancelStaging={() => {
-              engineRef.current?.cancelStagedAutoRig();
+              const engine = engineRef.current;
+              engine?.cancelStagedAutoRig();
+              const hasRig = engine?.hasValidRig() ?? false;
+              const restoredSockets = hasRig
+                ? socketDefsToSockets(engine!.sockets.exportSocketDefs())
+                : [];
+              setProject((prev) => ({
+                ...prev,
+                character: {
+                  ...prev.character,
+                  sockets: restoredSockets,
+                  status: hasRig ? 'ready' : 'raw',
+                },
+              }));
+              setHasPropWarning(engine?.sockets.getHasPropWarning() ?? false);
+              setSocketWarning(engine?.sockets.getWarningMessage() ?? null);
               setRigAnalysis(null);
               setRigStep(null);
               setWizardAwaitingConfirm(false);
@@ -1510,26 +2253,143 @@ export function App() {
                 engineRef.current?.setPlaying(true);
               }
             }}
-            onGoToPoseAnimator={() => setActiveTab('animate')}
+            onGoToPoseAnimator={() => {
+              if (!gates.animation.unlocked) return;
+              setActiveStep('animation');
+            }}
           />
         )}
 
-        {!inPlaytest && inspectorOpen && activeTab !== 'rig' && activeTab !== 'animate' && (
-          <InspectorPanel
-            activeTab={activeTab}
+        {/* Step 2: Animation Library & 3 Creation Flows */}
+        {!inPlaytest && inspectorOpen && activeStep === 'animation' && !animManualComposerOpen && (
+          <AnimationStagePanel
+            characterId={project.character.id}
+            skeleton={engineRef.current?.getSkeleton() ?? null}
+            skeletonType={engineRef.current?.getSkeletonType() ?? 'human'}
+            bindPose={engineRef.current?.poseController.getBindPose() ?? {}}
+            clips={characterClips}
+            aiDrafts={project.aiDrafts}
+            selectedClipId={project.selectedClipId}
+            inspectUsage={(clipId) => inspectClipUsage(project, clipId)}
+            onSelectClip={(clipId) => {
+              const clip = project.clips.find((c) => c.id === clipId);
+              setProject((prev) => ({ ...prev, selectedClipId: clipId }));
+              if (clip) handlePreviewStoreClip(clip);
+            }}
+            onPreviewClip={handlePreviewStoreClip}
+            onRenameClip={handleRenameStoreClip}
+            onDuplicateClip={handleDuplicateStoreClip}
+            onUpdateClipMeta={(clipId, patch) =>
+              setProject((prev) => ({
+                ...prev,
+                clips: prev.clips.map((c) => (c.id === clipId ? { ...c, ...patch } : c)),
+              }))
+            }
+            onTrimClip={handleTrimStoreClip}
+            onDeleteClipWithResolution={handleDeleteStoreClipSafe}
+            onDeleteClipImmediate={handleDeleteStoreClipImmediate}
+            onImportClipFile={handleImportExternalClipFile}
+            onCreateAiDraft={handleCreateAiDraft}
+            onAcceptAiDraft={handleAcceptAiDraft}
+            onDiscardAiDraft={handleDiscardAiDraft}
+            onPreviewAuthoredClip={(authored) => {
+              const engine = engineRef.current;
+              if (!engine) return;
+              const threeClip = buildThreeAnimationClip(authored);
+              engine.saveAuthoredClipToLibrary(threeClip);
+              engine.selectClipWithOptions(threeClip.name, {
+                loop: isClipLooped(authored),
+                speed: 1,
+              });
+              engine.setPlaying(true);
+            }}
+            onOpenManualComposer={() => setAnimManualComposerOpen(true)}
+            onNotify={(msg) => setStatusNotice(msg)}
+          />
+        )}
+
+        {/* Step 3: Unity-Style Animator State Machine */}
+        {!inPlaytest && inspectorOpen && activeStep === 'animator' && (
+          <AnimatorStagePanel
+            engine={engineRef.current}
+            character={project.character}
+            clips={characterClips}
+            animator={project.animator}
+            onChangeAnimator={(next) => {
+              recordBeforeMutate();
+              setProject((prev) => ({ ...prev, animator: next }));
+            }}
+            onNotify={(msg) => setStatusNotice(msg)}
+          />
+        )}
+
+        {/* Step 4: Items, Sockets, Moves & Advanced VFX */}
+        {!inPlaytest && inspectorOpen && activeStep === 'items_moves' && (
+          <ItemMoveStagePanel
+            project={project}
+            subTab={step4SubTab}
+            onChangeSubTab={setStep4SubTab}
+            modelRigValid={modelRigValid}
             equippedProp={equippedProp}
             hasPropWarning={hasPropWarning}
-            sockets={sockets}
+            socketWarning={socketWarning}
+            socketsDef={sockets}
             selectedSocketName={selectedSocketName}
             gizmoMode={gizmoMode}
             boneNames={boneNames}
             showSkeleton={showSkeleton}
             showSocketGizmos={showSocketGizmos}
-            onEquipProp={handleEquipProp}
+            onEquipProp={(propId) => handleEquipProp(propId)}
+            onEquipCustomItemGlb={async (file, socketName) => {
+              const engine = engineRef.current;
+              if (!engine) throw new Error('Engine chưa sẵn sàng.');
+              const modelName = await engine.equipCustomItemGlb(file, socketName);
+              const nextSockets = socketDefsToSockets(engine.sockets.exportSocketDefs());
+              setProject((prev) => ({
+                ...prev,
+                character: { ...prev.character, sockets: nextSockets },
+              }));
+              setHasPropWarning(engine.sockets.getHasPropWarning());
+              setSocketWarning(engine.sockets.getWarningMessage());
+              return modelName;
+            }}
             onSelectSocket={handleSelectSocket}
             onSetGizmoMode={handleSetGizmoMode}
             onRebindSocketBone={handleRebindSocketBone}
             onUpdateSocketTransform={handleUpdateSocketTransform}
+            onCreateSocket={(name, boneName) => {
+              const engine = engineRef.current;
+              if (!engine) return;
+              if (!engine.sockets.addCustomSocket(name, boneName)) {
+                setStatusNotice('Không thể tạo socket (kiểm tra tên hoặc xương).');
+                return;
+              }
+              recordBeforeMutate();
+              const nextSockets = socketDefsToSockets(engine.sockets.exportSocketDefs());
+              setProject((prev) => ({
+                ...prev,
+                character: { ...prev.character, sockets: nextSockets },
+              }));
+            }}
+            inspectSocketUsage={(socketId) => inspectSocketUsage(project, socketId)}
+            onDeleteSocketImmediate={(socketId) => {
+              recordBeforeMutate();
+              engineRef.current?.sockets.removeSocket(socketId);
+              setProject((prev) => ({
+                ...prev,
+                character: {
+                  ...prev.character,
+                  sockets: prev.character.sockets.filter(
+                    (s) => s.id !== socketId && s.name !== socketId
+                  ),
+                },
+              }));
+            }}
+            onDeleteSocketWithResolution={(socketId, resolution) => {
+              recordBeforeMutate();
+              engineRef.current?.sockets.removeSocket(socketId);
+              setProject((prev) => deleteSocketWithResolution(prev, socketId, resolution));
+            }}
             onToggleSkeleton={() => {
               const next = !showSkeleton;
               setShowSkeleton(next);
@@ -1540,16 +2400,53 @@ export function App() {
               setShowSocketGizmos(next);
               engineRef.current?.setSocketGizmosVisible(next);
             }}
-            moves={moves}
-            selectedMoveId={selectedMoveId}
-            availableClips={availableClips}
+            onUpsertItem={(item) => {
+              recordBeforeMutate();
+              setProject((prev) => {
+                const exists = prev.items.some((i) => i.id === item.id);
+                return {
+                  ...prev,
+                  items: exists
+                    ? prev.items.map((i) => (i.id === item.id ? item : i))
+                    : [...prev.items, item],
+                };
+              });
+            }}
+            onDeleteItem={(itemId) => {
+              recordBeforeMutate();
+              setProject((prev) => ({
+                ...prev,
+                items: prev.items.filter((i) => i.id !== itemId),
+                selectedItemId: prev.selectedItemId === itemId ? null : prev.selectedItemId,
+              }));
+            }}
+            onSelectItem={(itemId) =>
+              setProject((prev) => ({ ...prev, selectedItemId: itemId }))
+            }
             onSelectMove={handleSelectMove}
-            onAddMove={handleAddMove}
+            onSaveMove={(move) => {
+              const issues = validateMoveReferences(move, project);
+              if (issues.length > 0) {
+                return { ok: false, errors: issues.map((i) => i.message) };
+              }
+              recordBeforeMutate();
+              const cleanMove = { ...move, needsCheck: false };
+              setProject((prev) => {
+                const exists = prev.moves.some((m) => m.id === cleanMove.id);
+                return {
+                  ...prev,
+                  moves: exists
+                    ? prev.moves.map((m) => (m.id === cleanMove.id ? cleanMove : m))
+                    : [...prev.moves, cleanMove],
+                  selectedMoveId: cleanMove.id,
+                };
+              });
+              const clip = project.clips.find((c) => c.id === cleanMove.clipId);
+              if (clip) engineRef.current?.selectClip(clip.name);
+              return { ok: true, errors: [] };
+            }}
             onDeleteMove={handleDeleteMove}
-            onUpdateMove={handleUpdateMove}
-            onAddHitbox={handleAddHitbox}
-            onUpdateHitbox={handleUpdateHitbox}
-            onDeleteHitbox={handleDeleteHitbox}
+            combatMoves={moves}
             vfxPresets={vfxPresets}
             vfxBindings={vfxBindings}
             selectedPresetId={selectedPresetId}
@@ -1557,7 +2454,10 @@ export function App() {
             currentTime={playback.currentTime}
             onSelectPreset={setSelectedPresetId}
             onUpdatePreset={(p) =>
-              setVfxPresets((prev) => prev.map((x) => (x.id === p.id ? p : x)))
+              setProject((prev) => ({
+                ...prev,
+                vfxPresets: prev.vfxPresets.map((x) => (x.id === p.id ? p : x)),
+              }))
             }
             onTestFirePreset={(p) => {
               const sock =
@@ -1573,41 +2473,89 @@ export function App() {
             onSelectBinding={setSelectedBindingId}
             onAddBinding={handleQuickAttachVfx}
             onUpdateBinding={(b) =>
-              setVfxBindings((prev) => prev.map((x) => (x.id === b.id ? b : x)))
+              syncMovesAndBindingsToStore(
+                moves,
+                vfxBindings.map((x) => (x.id === b.id ? b : x))
+              )
             }
             onDuplicateBinding={handleDuplicateBinding}
             onDeleteBinding={(id) => {
               recordBeforeMutate();
-              setVfxBindings((prev) => prev.filter((b) => b.id !== id));
+              syncMovesAndBindingsToStore(
+                moves,
+                vfxBindings.filter((b) => b.id !== id)
+              );
               if (selectedBindingId === id) setSelectedBindingId(null);
             }}
-            characterName={characterName}
-            boneNaming={boneNaming}
-            skeletonOnly={skeletonOnly}
-            includeMirroredMoves={includeMirroredMoves}
-            selectedExportClips={selectedExportClips}
-            exportFormat={exportFormat}
-            exportValidation={exportValidation}
-            importReport={importReport}
-            embedSnippet={EMBED_SNIPPET}
-            onSetCharacterName={setCharacterName}
-            onSetBoneNaming={setBoneNaming}
-            onSetSkeletonOnly={setSkeletonOnly}
-            onSetIncludeMirroredMoves={setIncludeMirroredMoves}
-            onToggleExportClip={(name) =>
-              setSelectedExportClips((prev) =>
-                prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]
-              )
-            }
-            onSetExportFormat={setExportFormat}
-            onExportGlb={handleExportGlb}
-            onExportCombatJson={handleExportCombatJson}
-            onExportStandaloneVfxJs={handleExportStandaloneVfxJs}
-            onImportCombatJson={handleImportCombatJson}
-            onImportGlb={handleImportGlb}
+            onNotify={(msg) => setStatusNotice(msg)}
+          />
+        )}
+
+        {/* Step 5: Gameplay & Playtest Trace */}
+        {!inPlaytest && inspectorOpen && activeStep === 'gameplay' && (
+          <GameplayStagePanel
+            params={project.animator.params}
+            moves={project.moves}
+            inputBindings={project.inputBindings}
+            lastPlaytestHud={playtestHud}
+            onUpdateBindings={(nextBindings) => {
+              recordBeforeMutate();
+              setProject((prev) => ({ ...prev, inputBindings: nextBindings }));
+            }}
+            onStartPlaytest={handleTogglePlaytest}
+            onOpenExportModal={() => setExportModalOpen(true)}
           />
         )}
       </div>
+
+      {/* Global Validation Drawer */}
+      <ValidationDrawer
+        open={validationOpen && !inPlaytest}
+        issues={validationIssues}
+        onClose={() => setValidationOpen(false)}
+        onJumpToIssue={handleJumpToIssue}
+      />
+
+      {/* Top-bar Export / Import Modal */}
+      <ExportImportModal
+        open={exportModalOpen && !inPlaytest}
+        onClose={() => setExportModalOpen(false)}
+        modelRigValid={modelRigValid}
+        equippedProp={equippedProp}
+        hasPropWarning={hasPropWarning}
+        socketWarning={socketWarning}
+        sockets={sockets}
+        boneNames={boneNames}
+        availableClips={availableClips}
+        characterName={characterName}
+        boneNaming={boneNaming}
+        skeletonOnly={skeletonOnly}
+        includeMirroredMoves={includeMirroredMoves}
+        selectedExportClips={selectedExportClips}
+        exportFormat={exportFormat}
+        exportValidation={exportValidation}
+        importReport={importReport}
+        embedSnippet={EMBED_SNIPPET.replace(/Vanguard_Knight/g, characterName || 'character')}
+        onSetCharacterName={(name) =>
+          setProject((prev) => ({ ...prev, character: { ...prev.character, name } }))
+        }
+        onSetBoneNaming={(mode) => setProject((prev) => ({ ...prev, boneNaming: mode }))}
+        onSetSkeletonOnly={setSkeletonOnly}
+        onSetIncludeMirroredMoves={setIncludeMirroredMoves}
+        onToggleExportClip={(name) =>
+          setSelectedExportClips((prev) =>
+            prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]
+          )
+        }
+        onSetExportFormat={setExportFormat}
+        onExportGlb={handleExportGlb}
+        onExportCombatJson={handleExportCombatJson}
+        onExportStandaloneVfxJs={handleExportStandaloneVfxJs}
+        onImportCombatJson={handleImportCombatJson}
+        onImportGlb={handleImportGlb}
+        onExportProjectV2={handleExportProjectV2}
+        onImportProjectV2={handleImportProjectV2}
+      />
     </div>
   );
 }

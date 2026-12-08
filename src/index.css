@@ -29,7 +29,7 @@
     --tbeat-accent-hover: #22d394;
     --tbeat-accent-soft: rgba(16, 185, 129, 0.14);
     --tbeat-accent-border: rgba(16, 185, 129, 0.55);
-    --tbeat-accent-text: #5eead4;
+    --tbeat-accent-text: #6ee7b7;
   }
 
   html,
@@ -260,4 +260,44 @@ header nav button {
 
 ::-webkit-scrollbar-thumb:hover {
   background: #38414e;
+}
+
+/* Consistent emerald labels, hints, and keyboard focus across studio panels. */
+:root {
+  --tbeat-label: #6ee7b7;
+  --tbeat-placeholder: #799a88;
+}
+
+.field-label,
+label > span:first-child:not([class*='text-amber']):not([class*='text-red']):not([class*='text-cyan']):not([class*='text-sky']) {
+  color: var(--tbeat-label) !important;
+  font-weight: 600;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--tbeat-placeholder);
+  opacity: 0.86;
+}
+
+button,
+select,
+input,
+textarea {
+  transition-property: color, border-color, background-color, box-shadow;
+  transition-duration: 140ms;
+  transition-timing-function: ease;
+}
+
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--tbeat-accent-hover);
+  outline-offset: 2px;
+}
+
+select option {
+  background: var(--tbeat-bg-surface);
+  color: #e6ebf0;
 }

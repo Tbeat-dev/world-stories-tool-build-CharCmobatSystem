@@ -129,6 +129,7 @@ export interface SequencedSegmentSpan {
   startFrame: number;
   endFrame: number;
   blendFrames: number;
+  layer?: 'base' | 'overlay';
 }
 
 /**

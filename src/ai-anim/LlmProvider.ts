@@ -81,6 +81,8 @@ export function loadAiSettings(): AiSettings {
         if (parsed.provider === 'anthropic') {
           return { ...def, ...parsed };
         }
+        // Discard legacy browser-side Gemini credentials from older builds.
+        if (parsed.provider === 'gemini') sessionStorage.removeItem(SESSION_KEY);
       }
     }
     if (typeof localStorage !== 'undefined') {
@@ -90,6 +92,8 @@ export function loadAiSettings(): AiSettings {
         if (parsed.provider === 'anthropic' && parsed.persistLocalOptIn) {
           return { ...def, ...parsed };
         }
+        // Keep Anthropic's opt-in storage, but remove any legacy Gemini key record.
+        if (parsed.provider === 'gemini') localStorage.removeItem(LOCAL_KEY);
       }
     }
   } catch {
@@ -273,6 +277,9 @@ export function mapGeminiHttpErrorMessage(
     return `Tên model không tồn tại, hãy kiểm tra lại (HTTP 404)${suffix}`;
   }
   if (status === 400) {
+    if (/API_KEY_INVALID|API key not valid|invalid API key/i.test(cleanMsg)) {
+      return `Gemini từ chối API key. Hãy tạo hoặc kiểm tra key có quyền dùng Generative Language API (HTTP 400)${suffix}`;
+    }
     return `Yêu cầu hoặc schema không hợp lệ (HTTP 400)${suffix}`;
   }
   if (status === 401 || status === 403) {
@@ -284,8 +291,11 @@ export function mapGeminiHttpErrorMessage(
   if (status === 429) {
     return `Đã vượt giới hạn gọi API / hết quota (HTTP 429)${suffix}`;
   }
-  if (status === 503) {
+  if (status === 503 && /GEMINI_API_KEY|Settings\s*>\s*Secrets|API key|not configured|missing/i.test(cleanMsg)) {
     return `Máy chủ chưa được cấu hình GEMINI_API_KEY trong Settings > Secrets (HTTP 503)${suffix}`;
+  }
+  if (status === 503) {
+    return `Gemini đang quá tải hoặc tạm thời không khả dụng (HTTP 503). Hãy thử lại sau hoặc chọn model khác.${suffix}`;
   }
   if (status === 504) {
     return `Quá thời gian chờ (60s) khi gọi Gemini trên máy chủ (HTTP 504)${suffix}`;
@@ -418,8 +428,9 @@ export class GeminiProvider implements LlmProvider {
     const host = getAppHostLabel();
     const cleanSchema = sanitizeResponseSchema(req.schema);
     const hasSchema = Object.keys(cleanSchema).length > 0;
+    const poseGeneration = isPoseGenerationSchema(req.schema);
 
-    const maxOutputTokens = isPoseGenerationSchema(req.schema)
+    const maxOutputTokens = poseGeneration
       ? Math.max(8192, req.maxTokens || 0)
       : Math.max(2048, req.maxTokens || 0);
 
@@ -435,7 +446,9 @@ export class GeminiProvider implements LlmProvider {
           model: this.model,
           system: req.system,
           user: req.user,
-          schema: hasSchema ? cleanSchema : undefined,
+          // PoseScript is validated and repaired client-side. Gemini's constrained
+          // schema mode has rejected long key arrays for this response shape.
+          schema: hasSchema && !poseGeneration ? cleanSchema : undefined,
           maxTokens: maxOutputTokens,
         }),
       }
@@ -684,7 +697,8 @@ export async function generateGeminiStream(params: {
  */
 export async function checkGeminiModel(
   modelName: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs = 15_000
 ): Promise<{ exists: boolean; message: string; availableSample: string[] }> {
   const target = modelName.trim().replace(/^models\//, '');
   if (!target) {
@@ -696,13 +710,37 @@ export async function checkGeminiModel(
   }
 
   const host = getAppHostLabel();
-  const { res, contentType, rawBodyText: rawText } = await fetchSkippingBootSplash(
-    '/api/ai-anim/models',
-    {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let response: { res: Response; contentType: string; rawBodyText: string };
+  try {
+    response = await fetchSkippingBootSplash('/api/ai-anim/models', {
       method: 'GET',
-      signal,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new GeminiAdapterError(
+        `Quá thời gian chờ ${Math.round(timeoutMs / 1000)} giây khi kiểm tra model Gemini.`,
+        { status: 504, host, model: target },
+        false
+      );
     }
-  );
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onExternalAbort);
+  }
+
+  const { res, contentType, rawBodyText: rawText } = response;
 
   const rawSnippet = redactSensitiveText(rawText).slice(0, 300);
 
@@ -755,34 +793,38 @@ export async function checkGeminiModel(
 }
 
 /**
- * Send a tiny prompt through the server Gemini endpoint and report PASS/FAIL with reason and diagnostics.
+ * Check server authorization and model availability without generating content.
  */
 export async function testGeminiConnection(
   modelName: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs = 30_000
 ): Promise<{ ok: boolean; message: string; details?: GeminiErrorDetails }> {
   const target = modelName.trim().replace(/^models\//, '') || DEFAULT_MODELS.gemini;
   const host = getAppHostLabel();
-  const provider = new GeminiProvider(target);
 
   try {
-    await provider.generateJson({
-      system: 'Trả về JSON hợp lệ theo schema.',
-      user: 'Trả về {"ok": true}',
-      schema: {
-        type: 'object',
-        properties: { ok: { type: 'boolean' } },
-        required: ['ok'],
-      },
-      maxTokens: 128,
-      signal: signal ?? new AbortController().signal,
-    });
+    const check = await checkGeminiModel(target, signal, timeoutMs);
+    if (!check.exists) {
+      return {
+        ok: false,
+        message: `FAIL — ${check.message}`,
+        details: { status: 404, host, model: target },
+      };
+    }
     return {
       ok: true,
-      message: `PASS — Kết nối Gemini qua máy chủ thành công tới model "${target}".`,
+      message: `PASS — API key Gemini dùng được và model "${target}" khả dụng.`,
       details: { status: 200, host, model: target },
     };
   } catch (err) {
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        message: 'FAIL — Đã huỷ kiểm tra kết nối Gemini.',
+        details: { host, model: target },
+      };
+    }
     if (err instanceof GeminiAdapterError) {
       return {
         ok: false,

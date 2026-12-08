@@ -11,6 +11,7 @@ import {
 import type { BoneNamingMode, CombatFile, CombatMoveDef, ValidationResult } from './types';
 import type { WeaponSockets } from './WeaponSockets';
 import type { VfxBinding, VfxPreset } from '../vfx/VfxSystem';
+import type { AnimSkill } from '../animation/skills/types';
 
 export interface ExportOptions {
   characterName: string;
@@ -32,6 +33,7 @@ export function buildCombatFileSnapshot(params: {
   vfxBindings: VfxBinding[];
   includeMirroredMoves: boolean;
   selectedClipNames: string[];
+  animationSkills?: AnimSkill[];
 }): CombatFile {
   const selectedNorm = new Set(params.selectedClipNames.map(normalizeClipName));
 
@@ -73,6 +75,9 @@ export function buildCombatFileSnapshot(params: {
     moves: exportedMoves,
     vfxPresets: params.vfxPresets,
     vfxBindings: params.vfxBindings,
+    ...(params.animationSkills?.length
+      ? { animationSkills: params.animationSkills.map((skill) => structuredClone(skill)) }
+      : {}),
   };
 }
 
@@ -132,6 +137,14 @@ export async function exportCharacterGlb(
   // we temporarily hide gizmos (and props if skeletonOnly), rename bones if Mixamo, export, then restore!
   const hiddenNodes: { obj: THREE.Object3D; prevVisible: boolean }[] = [];
   const renamedBones: { obj: THREE.Object3D; prevName: string }[] = [];
+  const normalizationScale = Number(characterRoot.userData?.importNormalizationScale);
+  const originalScale = characterRoot.scale.clone();
+  const originalPivot = characterRoot.userData?.importOriginalPivot;
+  const offsetGroupName = characterRoot.userData?.importOffsetGroupName;
+  const offsetGroup = typeof offsetGroupName === 'string'
+    ? characterRoot.children.find((child) => child.name === offsetGroupName) ?? null
+    : null;
+  const originalOffsetPosition = offsetGroup?.position.clone() ?? null;
 
   characterRoot.traverse((obj) => {
     if (obj.userData?.is_combat_gizmo) {
@@ -177,6 +190,11 @@ export async function exportCharacterGlb(
   }
 
   try {
+    if (Number.isFinite(normalizationScale) && normalizationScale > 0 && originalPivot?.length === 3) {
+      characterRoot.scale.multiplyScalar(1 / normalizationScale);
+      offsetGroup?.position.add(new THREE.Vector3(originalPivot[0], originalPivot[1], originalPivot[2]));
+      characterRoot.updateMatrixWorld(true);
+    }
     const exporter = new GLTFExporter();
     const glbBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
       exporter.parse(
@@ -199,6 +217,9 @@ export async function exportCharacterGlb(
     });
     return new Blob([glbBuffer], { type: 'model/gltf-binary' });
   } finally {
+    characterRoot.scale.copy(originalScale);
+    if (offsetGroup && originalOffsetPosition) offsetGroup.position.copy(originalOffsetPosition);
+    characterRoot.updateMatrixWorld(true);
     for (const item of hiddenNodes) {
       item.obj.visible = item.prevVisible;
     }

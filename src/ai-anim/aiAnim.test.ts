@@ -21,12 +21,21 @@ import {
   GeminiAdapterError,
   GeminiProvider,
   generateGeminiStream,
+  loadAiSettings,
+  mapGeminiHttpErrorMessage,
   sanitizeResponseSchema,
   testGeminiConnection,
 } from './LlmProvider';
-import { POSE_SCRIPT_JSON_SCHEMA, SAMPLE_POSE_SCRIPTS, validatePoseScript } from './PoseScript';
+import {
+  getPoseScriptEndPose,
+  planPoseScriptSegments,
+  POSE_SCRIPT_JSON_SCHEMA,
+  SAMPLE_POSE_SCRIPTS,
+  stitchPoseScriptSegments,
+  validatePoseScript,
+} from './PoseScript';
 import { computeAimBoneLocalQuat, solvePoseScriptToAuthoredClip } from './PoseSolver';
-import type { LlmProvider } from './types';
+import type { LlmProvider, PoseScript } from './types';
 
 function captureBindPose(skeleton: THREE.Skeleton): PoseSnapshotMap {
   const out: PoseSnapshotMap = {};
@@ -42,11 +51,66 @@ function captureBindPose(skeleton: THREE.Skeleton): PoseSnapshotMap {
 }
 
 describe('Phase AI-0: Server-Backed Gemini Provider & Validated Request Pipeline', () => {
+  it('distinguishes Gemini overload from missing server key on HTTP 503', () => {
+    expect(
+      mapGeminiHttpErrorMessage(
+        503,
+        'The model is currently experiencing high demand. Spikes in demand are usually temporary.'
+      )
+    ).toContain('Gemini đang quá tải');
+    expect(mapGeminiHttpErrorMessage(503, 'No GEMINI_API_KEY configured')).toContain(
+      'Settings > Secrets'
+    );
+  });
+
   it('creates server-backed GeminiProvider without requiring a browser API key', () => {
     const def = createDefaultAiSettings();
     const provider = createLlmProvider(def);
     expect(provider).not.toBeNull();
     expect(provider?.id).toBe('gemini');
+  });
+
+  it('stops a hanging Gemini connection check and reports a timeout', async () => {
+    const fetchHang = vi.fn((_url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const abort = () => reject(new DOMException('Aborted', 'AbortError'));
+        if (init?.signal?.aborted) abort();
+        else init?.signal?.addEventListener('abort', abort, { once: true });
+      })
+    );
+    vi.stubGlobal('fetch', fetchHang);
+
+    try {
+      const result = await testGeminiConnection('gemini-4-hydrogen', undefined, 5);
+      expect(result.ok).toBe(false);
+      expect(result.message).toContain('Quá thời gian chờ');
+      expect(result.details?.status).toBe(504);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('clears legacy browser-stored Gemini settings without affecting Anthropic settings', () => {
+    const sessionRemove = vi.fn();
+    const localRemove = vi.fn();
+    vi.stubGlobal('sessionStorage', {
+      getItem: () => JSON.stringify({ provider: 'gemini', apiKey: 'legacy-gemini-key' }),
+      removeItem: sessionRemove,
+    });
+    vi.stubGlobal('localStorage', {
+      getItem: () => JSON.stringify({ provider: 'gemini', apiKey: 'legacy-gemini-key' }),
+      removeItem: localRemove,
+    });
+
+    try {
+      const settings = loadAiSettings();
+      expect(settings.provider).toBe('gemini');
+      expect(settings.apiKey).toBe('');
+      expect(sessionRemove).toHaveBeenCalledOnce();
+      expect(localRemove).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('retries ONCE with validation errors appended and recovers on valid 2nd response', async () => {
@@ -129,6 +193,52 @@ describe('Phase AI-0: Server-Backed Gemini Provider & Validated Request Pipeline
     expect(resTimeout.errors[0]).toContain('Quá thời gian chờ');
   });
 
+  it('retries one interrupted network call with the compact prompt and returns a short error if it fails', async () => {
+    let calls = 0;
+    const networkThenOk: LlmProvider = {
+      id: 'gemini',
+      generateJson: async (req) => {
+        calls++;
+        if (calls === 1) throw new TypeError('Failed to fetch');
+        expect(req.system).toBe('compact system');
+        expect(req.user).toContain('LẦN THỬ LẠI');
+        return { ok: true };
+      },
+    };
+    const result = await runValidatedLlmPipeline({
+      provider: networkThenOk,
+      system: 'long system',
+      user: 'long request',
+      schema: {},
+      compactRetry: { system: 'compact system', user: 'short request' },
+      validate: (raw) =>
+        (raw as { ok?: boolean })?.ok
+          ? { valid: true, value: { ok: true }, errors: [] }
+          : { valid: false, value: null, errors: ['JSON không đúng'] },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.retried).toBe(true);
+    expect(calls).toBe(2);
+
+    const networkAlwaysFails: LlmProvider = {
+      id: 'gemini',
+      generateJson: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+    };
+    const failed = await runValidatedLlmPipeline({
+      provider: networkAlwaysFails,
+      system: 'long system',
+      user: 'long request',
+      schema: {},
+      compactRetry: { system: 'compact system', user: 'short request' },
+      validate: () => ({ valid: false, value: null, errors: ['JSON không đúng'] }),
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.errors.join(' ')).toContain('Không thể kết nối máy chủ AI');
+    expect(failed.retried).toBe(true);
+  });
+
   it('detects HTTP 200 HTML response ("Starting Server...") before parsing and reports host', async () => {
     const fetchHtml = vi.fn().mockResolvedValue({
       ok: true,
@@ -176,10 +286,7 @@ describe('Phase AI-0: Server-Backed Gemini Provider & Validated Request Pipeline
         headers: new Headers({ 'content-type': 'application/json' }),
         text: async () =>
           JSON.stringify({
-            text: '{"ok":true}',
-            finishReason: 'STOP',
-            blockReason: null,
-            status: 200,
+            models: [{ name: 'models/gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }],
           }),
       });
     vi.stubGlobal('fetch', fetchWarmup);
@@ -316,6 +423,7 @@ describe('Phase AI-0: Server-Backed Gemini Provider & Validated Request Pipeline
       // Verify pose generation raised maxTokens >= 8192 in server request
       const sentBody = JSON.parse(String((fetchMaxTokens.mock.calls[0][1] as RequestInit).body));
       expect(sentBody.maxTokens).toBeGreaterThanOrEqual(8192);
+      expect(sentBody.schema).toBeUndefined();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -358,6 +466,53 @@ describe('Phase AI-0: Server-Backed Gemini Provider & Validated Request Pipeline
         expect(err.message).toContain('SAFETY');
         expect(err.details.blockReason).toBe('SAFETY');
       }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('retries MAX_TOKENS once with a compact pose prompt and still omits Gemini responseSchema', async () => {
+    const fetchSpy = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify({ text: '{"version":1,"keys":[', finishReason: 'MAX_TOKENS', status: 200 }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify({
+            text: JSON.stringify(SAMPLE_POSE_SCRIPTS.idle),
+            finishReason: 'STOP',
+            status: 200,
+          }),
+      });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    try {
+      const provider = new GeminiProvider('gemini-4-hydrogen');
+      const result = await runValidatedLlmPipeline({
+        provider,
+        system: 'long pose instructions',
+        user: 'long pose request',
+        schema: POSE_SCRIPT_JSON_SCHEMA,
+        validate: (raw) => validatePoseScript(raw),
+        maxTokens: 8192,
+        compactRetry: { system: 'compact instructions', user: 'short pose request' },
+      });
+      expect(result.ok).toBe(true);
+      expect(result.retried).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const retryBody = JSON.parse(String((fetchSpy.mock.calls[1][1] as RequestInit).body));
+      expect(retryBody.system).toBe('compact instructions');
+      expect(retryBody.user).toContain('LẦN THỬ LẠI');
+      expect(retryBody.maxTokens).toBeGreaterThanOrEqual(8192);
+      expect(retryBody.schema).toBeUndefined();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -563,10 +718,7 @@ describe('Phase AI-0: Server-Backed Gemini Provider & Validated Request Pipeline
       headers: new Headers({ 'content-type': 'application/json' }),
       text: async () =>
         JSON.stringify({
-          text: '{"ok":true}',
-          finishReason: 'STOP',
-          blockReason: null,
-          status: 200,
+          models: [{ name: 'models/gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }],
         }),
     });
     vi.stubGlobal('fetch', fetchPing);
@@ -574,7 +726,7 @@ describe('Phase AI-0: Server-Backed Gemini Provider & Validated Request Pipeline
       const pass = await testGeminiConnection('gemini-4-hydrogen');
       expect(pass.ok).toBe(true);
       expect(pass.message).toContain('PASS');
-      expect(fetchPing.mock.calls[0][0]).toBe('/api/ai-anim/generate');
+      expect(fetchPing.mock.calls[0][0]).toBe('/api/ai-anim/models');
     } finally {
       vi.unstubAllGlobals();
     }
@@ -688,6 +840,93 @@ describe('Phase AI-2: BoneRoleMap, PoseScript Validator & PoseSolver', () => {
         }
       }
     }
+  });
+
+  it('accepts sparse frame 0 pose groups that PoseSolver fills with neutral defaults', () => {
+    const sparseScript = {
+      version: 1,
+      name: 'Friendly_Wave',
+      lengthFrames: 60,
+      loop: true,
+      inPlace: true,
+      keys: [
+        { frame: 0, head: { pitch: 0 } },
+        { frame: 30, arm_r: { upper: [0.2, 0.9, 0.1], lower: [0, 0.8, 0.2] } },
+        { frame: 60, arm_r: { upper: [0, -1, 0], lower: [0, -1, 0] }, head: { pitch: 0 } },
+      ],
+    };
+    expect(validatePoseScript(sparseScript).valid).toBe(true);
+    expect(
+      validatePoseScript({ ...sparseScript, keys: [{ frame: 0 }, { frame: 60 }] }).valid
+    ).toBe(false);
+  });
+
+  it('keeps the pose key array cap in validation instead of the provider schema', () => {
+    expect('maxItems' in POSE_SCRIPT_JSON_SCHEMA.properties.keys).toBe(false);
+    expect(validatePoseScript({
+      ...SAMPLE_POSE_SCRIPTS.wave,
+      keys: Array.from({ length: 25 }, (_, frame) => ({ frame, head: { pitch: 0 } })),
+    }).valid).toBe(false);
+  });
+
+  it('plans clips as contiguous <=60-frame segments and stitches sparse keys at shared boundaries', () => {
+    for (const totalFrames of [12, 60, 61, 120, 121, 300]) {
+      const segments = planPoseScriptSegments(totalFrames);
+      expect(segments.reduce((sum, segment) => sum + segment.lengthFrames, 0)).toBe(totalFrames);
+      expect(segments.every((segment) => segment.lengthFrames >= 12 && segment.lengthFrames <= 60)).toBe(true);
+      expect(segments.reduce((sum, segment) => sum + segment.keyBudget, 0)).toBe(24);
+      expect(segments[0].startFrame).toBe(0);
+      for (let i = 1; i < segments.length; i++) {
+        expect(segments[i].startFrame).toBe(segments[i - 1].startFrame + segments[i - 1].lengthFrames);
+      }
+    }
+
+    const [firstRange, secondRange] = planPoseScriptSegments(61);
+    const first: PoseScript = {
+      ...SAMPLE_POSE_SCRIPTS.idle,
+      lengthFrames: firstRange.lengthFrames,
+      keys: [
+        { frame: 0, spine: { pitch: 1 } },
+        { frame: firstRange.lengthFrames, spine: { pitch: 2 }, head: { yaw: 5 } },
+      ],
+    };
+    const second: PoseScript = {
+      ...SAMPLE_POSE_SCRIPTS.wave,
+      lengthFrames: secondRange.lengthFrames,
+      keys: [
+        { frame: 0, spine: { yaw: 3 }, arm_r: { upper: [0, 1, 0] as [number, number, number] } },
+        { frame: secondRange.lengthFrames, spine: { pitch: 4 } },
+      ],
+    };
+    const endPose = getPoseScriptEndPose(first);
+    expect(endPose.frame).toBe(firstRange.lengthFrames);
+    const stitched = stitchPoseScriptSegments(
+      [
+        { startFrame: firstRange.startFrame, script: first },
+        { startFrame: secondRange.startFrame, script: second },
+      ],
+      61,
+      false
+    );
+    expect(stitched.lengthFrames).toBe(61);
+    expect(stitched.keys[0].frame).toBe(0);
+    expect(stitched.keys[stitched.keys.length - 1].frame).toBe(61);
+    const seam = stitched.keys.find((key) => key.frame === firstRange.lengthFrames);
+    expect(seam?.spine).toMatchObject({ pitch: 2, yaw: 3 });
+    expect(seam?.head?.yaw).toBe(5);
+    expect(seam?.arm_r?.upper).toEqual([0, 1, 0]);
+  });
+
+  it('drops invalid pose tracks in recovery mode while retaining strict validation by default', () => {
+    const malformed = structuredClone(SAMPLE_POSE_SCRIPTS.wave);
+    malformed.keys[0].arm_r!.upper = [0, 0, 0];
+    malformed.keys[0].hips!.yaw = 180;
+    expect(validatePoseScript(malformed).valid).toBe(false);
+    const recovered = validatePoseScript(malformed, { dropInvalidTracks: true });
+    expect(recovered.valid).toBe(true);
+    expect(recovered.value?.keys[0].arm_r).toBeUndefined();
+    expect(recovered.value?.keys[0].hips).toBeUndefined();
+    expect(recovered.value?.keys[0].arm_l).toBeDefined();
   });
 });
 

@@ -24,9 +24,11 @@ import type { VfxBinding, VfxPreset, VfxTrigger, VfxType } from '../vfx/VfxSyste
 
 interface InspectorPanelProps {
   activeTab: StudioTab;
+  modelRigValid: boolean;
   // Rig & Sockets
   equippedProp: PropWeaponId;
   hasPropWarning: boolean;
+  socketWarning: string | null;
   sockets: SocketDef[];
   selectedSocketName: string | null;
   gizmoMode: 'translate' | 'rotate';
@@ -97,6 +99,7 @@ interface InspectorPanelProps {
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [manualHandBone, setManualHandBone] = useState('');
 
   const selectedMove = props.moves.find((m) => m.id === props.selectedMoveId) ?? props.moves[0];
   const selectedMoveDuration =
@@ -124,31 +127,61 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
           <>
             <section className="space-y-3">
               <div className="flex items-center justify-between">
-                <h2 className="font-display text-sm font-semibold text-slate-100">
-                  Vũ khí & Props (Tái sử dụng PropsManager)
-                </h2>
+                <h2 className="font-display text-sm font-semibold text-slate-100">Vũ khí & Props</h2>
               </div>
-              <select
-                value={props.equippedProp}
-                onChange={(e) => props.onEquipProp(e.target.value as PropWeaponId)}
-                className="w-full bg-[#181c26] border border-slate-700/80 rounded px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-amber-500"
-              >
-                {PROP_CATALOG.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
+              <label className="block space-y-1" style={{ display: props.modelRigValid ? undefined : 'none' }}>
+                <span className="field-label text-[10px]">Vũ khí</span>
+                <select
+                  aria-label="Vũ khí"
+                  value={props.equippedProp}
+                  onChange={(e) => props.onEquipProp(e.target.value as PropWeaponId)}
+                  className="w-full bg-[#181c26] border border-slate-700/80 rounded px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-amber-500"
+                >
+                  {PROP_CATALOG.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {!props.modelRigValid && (
+                <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+                  Model chưa có rig. Hãy chạy Auto-Rig hoặc Rig Editor.
+                </div>
+              )}
 
               {props.hasPropWarning && (
                 <div className="flex items-start gap-2 p-2.5 rounded bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
                   <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
-                  <span>
-                    Chưa gắn vũ khí: đang đặt cặp socket_weapon_base / socket_weapon_tip mặc định trên tay phải.
-                  </span>
+                  <span>{props.socketWarning ?? 'Chưa gắn vũ khí: socket đòn đánh đang dùng vị trí mặc định trên tay phải.'}</span>
                 </div>
               )}
 
+              {props.modelRigValid &&
+                !props.sockets.some((socket) => socket.name === 'socket_hand_r') &&
+                props.boneNames.length > 0 && (
+                  <div className="space-y-2 p-2.5 rounded bg-sky-500/10 border border-sky-500/30 text-xs text-sky-100">
+                    <span>Không tìm thấy xương tay phải. Chọn xương thủ công để gắn vũ khí.</span>
+                    <select
+                      aria-label="Xương tay phải thủ công"
+                      value={props.boneNames.includes(manualHandBone) ? manualHandBone : props.boneNames[0]}
+                      onChange={(event) => setManualHandBone(event.target.value)}
+                      className="w-full bg-[#181c26] border border-slate-700 rounded px-2 py-1 text-xs"
+                    >
+                      {props.boneNames.map((boneName) => <option key={boneName} value={boneName}>{boneName}</option>)}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => props.onRebindSocketBone(
+                        'socket_hand_r',
+                        props.boneNames.includes(manualHandBone) ? manualHandBone : props.boneNames[0]
+                      )}
+                      className="w-full px-2 py-1 rounded bg-sky-500/20 border border-sky-400/40"
+                    >
+                      Gắn socket vào xương đã chọn
+                    </button>
+                  </div>
+                )}
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1002,6 +1035,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
 
                   <div className="grid grid-cols-2 gap-1.5">
                     <select
+                      aria-label="VFX preset"
                       value={selectedBinding.presetId}
                       onChange={(e) =>
                         props.onUpdateBinding({ ...selectedBinding, presetId: e.target.value })
@@ -1015,6 +1049,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
                       ))}
                     </select>
                     <select
+                      aria-label="Thời điểm kích hoạt VFX"
                       value={selectedBinding.trigger}
                       onChange={(e) =>
                         props.onUpdateBinding({
@@ -1031,6 +1066,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
 
                   <div className="grid grid-cols-2 gap-1.5">
                     <select
+                      aria-label="Socket VFX"
                       value={selectedBinding.socket}
                       onChange={(e) =>
                         props.onUpdateBinding({ ...selectedBinding, socket: e.target.value })
@@ -1044,6 +1080,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
                       ))}
                     </select>
                     <input
+                      aria-label="Thời điểm VFX (giây)"
                       type="number"
                       step={0.02}
                       min={0}
@@ -1090,7 +1127,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
                     className="w-full bg-[#181c26] border border-slate-700 rounded px-2 py-1.5 text-xs"
                   >
                     <option value="glb">GLB (Hỗ trợ Socket)</option>
-                    <option value="fbx">FBX (Cơ bản)</option>
+                    <option value="fbx">FBX (Ngoài phạm vi)</option>
                   </select>
                 </label>
                 <label className="block space-y-1">
@@ -1108,7 +1145,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
 
               {props.exportFormat === 'fbx' && (
                 <div className="p-2.5 rounded bg-amber-500/10 border border-amber-500/40 text-xs text-amber-200">
-                  FBX không hỗ trợ socket — tuỳ chọn xuất combat đã tự động tắt. Vui lòng dùng GLB để giữ đủ node socket_*.
+                  FBX hiện ngoài phạm vi hỗ trợ. Nhập mô hình và xuất nhân vật dùng GLB/glTF; xuất combat kèm socket dùng GLB.
                 </div>
               )}
 
@@ -1285,7 +1322,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
                     {copiedSnippet ? 'Đã chép' : 'Copy Embed Snippet'}
                   </button>
                 </div>
-                <pre className="p-2 rounded bg-[#0a0c10] border border-slate-800 text-[10px] font-mono-tabular text-slate-300 overflow-x-auto leading-relaxed">
+                <pre className="p-2 rounded bg-[#0a0c10] border border-slate-800 text-[10px] font-mono-tabular text-slate-300 whitespace-pre-wrap break-all leading-relaxed">
                   {props.embedSnippet}
                 </pre>
               </div>

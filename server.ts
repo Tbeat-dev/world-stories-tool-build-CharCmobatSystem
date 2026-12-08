@@ -10,6 +10,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 const MAX_AI_ANIM_BYTES = 100 * 1024;
 const SERVER_GEMINI_TIMEOUT_MS = 60_000;
+let runtimeGeminiApiKey: string | null = null;
 
 const ALLOWED_SCHEMA_KEYS = new Set([
   'type',
@@ -28,7 +29,7 @@ function resolveGeminiModel(requested?: unknown): string {
 }
 
 function createServerGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = runtimeGeminiApiKey ?? process.env.GEMINI_API_KEY?.trim() ?? '';
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
@@ -106,7 +107,12 @@ function supportsThinkingLevel(model: string): boolean {
 }
 
 function extractGeminiError(err: unknown): { status: number; message: string } {
-  const anyErr = err as { status?: number; code?: number; message?: string };
+  const anyErr = err as {
+    status?: number;
+    code?: number;
+    message?: string;
+    cause?: { code?: string; message?: string };
+  };
   let rawMsg = typeof anyErr?.message === 'string' ? anyErr.message : String(err);
 
   try {
@@ -118,11 +124,19 @@ function extractGeminiError(err: unknown): { status: number; message: string } {
     // rawMsg is plain text
   }
 
+  const causeCode = anyErr?.cause?.code ?? '';
+  const networkFailure =
+    /fetch failed|ECONNRESET|ECONNREFUSED|ENETUNREACH|EAI_AGAIN|ETIMEDOUT/i.test(
+      `${rawMsg} ${causeCode} ${anyErr?.cause?.message ?? ''}`
+    );
+
   const status =
     typeof anyErr?.status === 'number'
       ? anyErr.status
       : typeof anyErr?.code === 'number'
         ? anyErr.code
+        : networkFailure
+          ? 502
         : /429|RESOURCE_EXHAUSTED/i.test(rawMsg)
           ? 429
           : /401|UNAUTHENTICATED/i.test(rawMsg)
@@ -137,7 +151,9 @@ function extractGeminiError(err: unknown): { status: number; message: string } {
 
   return {
     status,
-    message: redactSensitiveText(rawMsg).slice(0, 240),
+    message: status === 502
+      ? 'Máy chủ không kết nối được Google Gemini API. Hãy kiểm tra quyền mạng HTTPS của máy chủ.'
+      : redactSensitiveText(rawMsg).slice(0, 240),
   };
 }
 
@@ -161,8 +177,26 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      geminiConfigured: Boolean(runtimeGeminiApiKey ?? process.env.GEMINI_API_KEY?.trim()),
       defaultModel: DEFAULT_GEMINI_MODEL,
+    });
+  });
+
+  app.post('/api/ai-anim/key', (req, res) => {
+    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    if (!apiKey || apiKey.length > 512) {
+      res.status(400).json({ error: { message: 'API key Gemini không hợp lệ.', code: 400 } });
+      return;
+    }
+    runtimeGeminiApiKey = apiKey;
+    res.json({ ok: true, configured: true });
+  });
+
+  app.delete('/api/ai-anim/key', (_req, res) => {
+    runtimeGeminiApiKey = null;
+    res.json({
+      ok: true,
+      configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     });
   });
 
@@ -171,7 +205,7 @@ async function startServer() {
     if (!ai) {
       res.status(503).json({
         error: {
-          message: 'Máy chủ chưa có GEMINI_API_KEY trong Settings > Secrets.',
+          message: 'Máy chủ chưa có Gemini API key. Hãy nhập key trong Cài đặt AI hoặc cấu hình Settings > Secrets.',
           status: 'UNAVAILABLE',
         },
       });
@@ -180,12 +214,14 @@ async function startServer() {
 
     const abortController = new AbortController();
     const timer = setTimeout(() => abortController.abort(), SERVER_GEMINI_TIMEOUT_MS);
-    req.on('close', () => {
+    res.on('close', () => {
       if (!res.writableEnded) abortController.abort();
     });
 
     try {
-      const pager = await ai.models.list({ config: { pageSize: 100 } });
+      const pager = await ai.models.list({
+        config: { pageSize: 100, abortSignal: abortController.signal },
+      });
       const models: { name: string; displayName?: string }[] = [];
       for await (const m of pager) {
         if (abortController.signal.aborted) return;
@@ -214,7 +250,7 @@ async function startServer() {
     if (!ai) {
       res.status(503).json({
         error: {
-          message: 'Máy chủ chưa có GEMINI_API_KEY trong Settings > Secrets.',
+          message: 'Máy chủ chưa có Gemini API key. Hãy nhập key trong Cài đặt AI hoặc cấu hình Settings > Secrets.',
           status: 'UNAVAILABLE',
         },
         text: '',
@@ -268,8 +304,8 @@ async function startServer() {
       typeof body?.maxTokens === 'number' && Number.isFinite(body.maxTokens) && body.maxTokens > 0
         ? Math.floor(body.maxTokens)
         : 2048;
-    const shouldIncludeThinking =
-      body?.includeThinking === true && supportsThinkingLevel(model);
+    // Keep more of the bounded output budget available for the structured JSON pose script.
+    const shouldUseLowThinking = /^gemini-(3|4)(?:[.-]|$)/i.test(model);
 
     const abortController = new AbortController();
     let timedOut = false;
@@ -277,12 +313,12 @@ async function startServer() {
       timedOut = true;
       abortController.abort();
     }, SERVER_GEMINI_TIMEOUT_MS);
-    req.on('close', () => {
+    res.on('close', () => {
       if (!res.writableEnded) abortController.abort();
     });
 
     try {
-      const response = await ai.models.generateContent({
+      const generateOptions = {
         model,
         contents: userPrompt,
         config: {
@@ -290,12 +326,23 @@ async function startServer() {
           responseMimeType: 'application/json',
           ...(responseSchema ? { responseSchema } : {}),
           maxOutputTokens,
-          ...(shouldIncludeThinking
+          ...(shouldUseLowThinking
             ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
             : {}),
           abortSignal: abortController.signal,
         },
-      });
+      };
+      let response;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          response = await ai.models.generateContent(generateOptions);
+          break;
+        } catch (err) {
+          if (attempt > 0 || extractGeminiError(err).status !== 503) throw err;
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          if (abortController.signal.aborted) throw err;
+        }
+      }
 
       const candidate0 = response.candidates?.[0];
       const partsText = (candidate0?.content?.parts ?? [])
@@ -348,7 +395,7 @@ async function startServer() {
     if (!ai) {
       res.status(503).json({
         error: {
-          message: 'Máy chủ chưa có GEMINI_API_KEY trong Settings > Secrets.',
+          message: 'Máy chủ chưa có Gemini API key. Hãy nhập key trong Cài đặt AI hoặc cấu hình Settings > Secrets.',
           status: 'UNAVAILABLE',
         },
       });
@@ -381,7 +428,7 @@ async function startServer() {
       body?.includeThinking === true && supportsThinkingLevel(model);
 
     const abortController = new AbortController();
-    req.on('close', () => {
+    res.on('close', () => {
       if (!res.writableEnded) abortController.abort();
     });
 
@@ -450,7 +497,7 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
 
     const abortController = new AbortController();
-    req.on('close', () => {
+    res.on('close', () => {
       if (!res.writableEnded) abortController.abort();
     });
 

@@ -3,6 +3,8 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
+import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { buildProceduralWarriorRig, type BuiltCharacterRig } from './RigBuilder';
 import { WeaponSockets } from './WeaponSockets';
 import { HitboxManager } from './HitboxManager';
@@ -13,12 +15,30 @@ import { VfxSystem, type VfxBinding, type VfxPreset } from '../vfx/VfxSystem';
 import {
   analyzeImportedModel,
   autoWeightSkinGroup,
+  buildTemplateSkeleton,
   buildUnriggedSampleMesh,
+  getRigModelBounds,
+  inspectExistingSkeleton,
+  mapExistingBoneNamesToStandard,
+  normalizeImportedModelPivot,
+  resetSkeletonToBindPose,
+  retargetClipRotationsToSkeleton,
+  retargetClipTranslationsToSkeleton,
   type ModelAnalysisReport,
   type RigQualitySummary,
   type SkeletonType,
 } from '../rigging/AutoRigWorkflow';
+import type { RigExtras, RigTemplateId } from '../rigging/RigTemplates';
+import { RigEditorController, type RigVisibilityGroup } from '../rigging/RigEditorController';
 import { PoseController } from '../animator/PoseController';
+import {
+  describeClipTrackCompatibility,
+  findBoneForAnimationTrack,
+  remapAnimationTracksToSkeleton,
+  type ClipTrackRemapDiagnostic,
+} from '../rigging/BoneNameUtils';
+import { fitImportedModelCapsule } from '../rigging/ImportedModelCapsule';
+import { hasValidRig, inspectAnimationRig } from '../rigging/RigValidation';
 
 export interface PlaybackSnapshot {
   clipName: string;
@@ -34,6 +54,8 @@ export interface StudioEngineCallbacks {
   onContextLost: (lost: boolean) => void;
   onPoseBoneSelected?: (boneName: string | null) => void;
   onPoseBoneTransformed?: (boneName: string, bakedBones?: string[]) => void;
+  onRigBoneSelected?: (boneName: string | null) => void;
+  onRigStructureChanged?: () => void;
 }
 
 export class StudioEngine {
@@ -44,11 +66,12 @@ export class StudioEngine {
   private camera: THREE.PerspectiveCamera;
   private controls: OrbitControls;
   private transformControls: TransformControls;
+  private rigEditor!: RigEditorController;
   private isSoftwareGl: boolean;
 
   private rig: BuiltCharacterRig;
   private skeletonHelper: THREE.SkeletonHelper | null = null;
-  private mixer: THREE.AnimationMixer;
+  private mixer: THREE.AnimationMixer | null = null;
   private currentAction: THREE.AnimationAction | null = null;
   private currentClipName = 'Slash_Light_1';
   private isPlaying = true;
@@ -65,13 +88,27 @@ export class StudioEngine {
   private authoredPreviewAction: THREE.AnimationAction | null = null;
   private authoredPreviewPlaying = false;
   private pendingRawModel: THREE.Group | null = null;
+  private pendingRawClips: THREE.AnimationClip[] = [];
+  private pendingTemplateSkeleton: { skeleton: THREE.Skeleton; rootBone: THREE.Bone } | null = null;
+  private stagedSkeletonHelper: THREE.SkeletonHelper | null = null;
+  private stagedOldHelperVisibility: boolean | null = null;
   private currentSkeletonType: SkeletonType = 'human';
+  private importedModelCapsule: THREE.Mesh | null = null;
+  private importedModelCapsuleScale = new THREE.Vector3(1, 1, 1);
+  private currentImportedModelScale = new THREE.Vector3();
+  private activeModelHasValidRig = true;
 
   private frameId = 0;
   private disposed = false;
   private lastTimestamp = 0;
+  private currentFps = 60;
   private currentMove: CombatMoveDef | null = null;
   private allMoves: CombatMoveDef[] = [];
+  private playtestKeyInputMap: Record<string, CombatInputType> = {
+    KeyJ: 'light',
+    KeyK: 'heavy',
+    Space: 'dash',
+  };
 
   private floorTexture: THREE.CanvasTexture;
   private envRT: THREE.WebGLRenderTarget;
@@ -217,6 +254,23 @@ export class StudioEngine {
       onBoneTransformed: (boneName, bakedBones) =>
         this.callbacks.onPoseBoneTransformed?.(boneName, bakedBones),
     });
+    this.rigEditor = new RigEditorController(
+      this.scene,
+      this.camera,
+      canvas,
+      this.controls,
+      this.transformControls,
+      {
+        onSelectBone: (boneName) => this.callbacks.onRigBoneSelected?.(boneName),
+        onStructureChanged: () => {
+          this.updateImportedModelCapsule(this.pendingRawModel ?? this.rig.rootGroup);
+          this.callbacks.onRigStructureChanged?.();
+        },
+      },
+      () => this.isPlaying,
+      (playing) => { this.isPlaying = playing; }
+    );
+    this.rigEditor.setRig(this.rig.rootGroup, this.rig.skeleton, this.skeletonHelper, this.rig.clips);
 
     this.selectClip('Slash_Light_1');
 
@@ -241,6 +295,86 @@ export class StudioEngine {
     this.lastTimestamp = performance.now();
     this.tick();
   };
+
+  private updateImportedModelCapsule(model: THREE.Object3D) {
+    const fit = fitImportedModelCapsule(model, model, this.importedModelCapsule);
+    this.importedModelCapsule = fit?.mesh ?? null;
+    model.getWorldScale(this.importedModelCapsuleScale);
+    return fit;
+  }
+
+  private logImportedModelDiagnostics(
+    model: THREE.Object3D,
+    skeleton: THREE.Skeleton,
+    clips: THREE.AnimationClip[],
+    remapDiagnostics?: ClipTrackRemapDiagnostic[]
+  ) {
+    const capsuleWasChild = this.importedModelCapsule?.parent === model;
+    if (capsuleWasChild) this.importedModelCapsule?.removeFromParent();
+    model.updateMatrixWorld(true);
+    this.scene.updateMatrixWorld(true);
+    const excludedMeshes: { object: THREE.Object3D; parent: THREE.Object3D }[] = [];
+    model.traverse((object) => {
+      if (object.userData?.excludeFromImportedBounds && object.parent) {
+        excludedMeshes.push({ object, parent: object.parent });
+      }
+    });
+    for (const { object } of excludedMeshes) object.removeFromParent();
+    const bounds = new THREE.Box3().setFromObject(model, true);
+    for (const { object, parent } of excludedMeshes) parent.add(object);
+    if (capsuleWasChild && this.importedModelCapsule) model.add(this.importedModelCapsule);
+    model.updateMatrixWorld(true);
+    this.scene.updateMatrixWorld(true);
+    const size = bounds.getSize(new THREE.Vector3());
+    const rootWorldPosition = model.getWorldPosition(new THREE.Vector3());
+    const rootWorldScale = model.getWorldScale(new THREE.Vector3());
+    const modelBones = new Set<THREE.Bone>(skeleton.bones);
+    model.traverse((object) => {
+      if ((object as THREE.Bone).isBone) modelBones.add(object as THREE.Bone);
+    });
+    const clipDiagnostics = clips.map((clip) => {
+      const known = remapDiagnostics?.find((entry) => entry.clipName === clip.name);
+      const unmatched = known?.unmatchedTrackNames ?? clip.tracks
+        .filter((track) => !findBoneForAnimationTrack(skeleton, track.name))
+        .map((track) => track.name);
+      return {
+        clipName: clip.name,
+        trackCount: known?.totalTrackCount ?? clip.tracks.length,
+        unmatchedTrackCount: known?.totalTrackCount !== undefined
+          ? known.totalTrackCount - known.matchedTrackCount
+          : unmatched.length,
+        firstTenUnmatchedTrackNames: unmatched.slice(0, 10),
+      };
+    });
+    const capsuleWorldPosition = this.importedModelCapsule
+      ?.getWorldPosition(new THREE.Vector3()).toArray() ?? null;
+    const rigInfo = inspectAnimationRig(model);
+    const childMeshNames: string[] = [];
+    model.traverse((object) => {
+      const mesh = object as THREE.Mesh;
+      if (mesh.isMesh) childMeshNames.push(mesh.name || '(unnamed mesh)');
+    });
+
+    console.log('[Uploaded model diagnostics]', {
+      modelBox: {
+        min: bounds.min.toArray(),
+        max: bounds.max.toArray(),
+        size: size.toArray(),
+      },
+      root: {
+        localScale: model.scale.toArray(),
+        worldScale: rootWorldScale.toArray(),
+        localPosition: model.position.toArray(),
+        worldPosition: rootWorldPosition.toArray(),
+      },
+      capsuleWorldPosition,
+      skinnedMeshCount: rigInfo.skinnedMeshCount,
+      boneCount: modelBones.size,
+      boneNames: [...modelBones].map((bone) => bone.name),
+      childMeshNames,
+      clips: clipDiagnostics,
+    });
+  }
 
   private createArenaGridTexture(): THREE.CanvasTexture {
     const canvas = document.createElement('canvas');
@@ -282,7 +416,7 @@ export class StudioEngine {
   }
 
   public getBoneNames(): string[] {
-    return this.rig.skeleton.bones.map((b) => b.name);
+    return (this.pendingTemplateSkeleton?.skeleton ?? this.rig.skeleton).bones.map((b) => b.name);
   }
 
   public getCharacterName(): string {
@@ -297,6 +431,10 @@ export class StudioEngine {
     return this.rig.skeleton;
   }
 
+  public hasValidRig(): boolean {
+    return !this.pendingRawModel && this.activeModelHasValidRig && hasValidRig(this.rig.rootGroup);
+  }
+
   public getRendererMemoryStats() {
     return {
       geometries: this.renderer.info.memory.geometries,
@@ -304,9 +442,70 @@ export class StudioEngine {
     };
   }
 
+  public getFps(): number {
+    return Math.round(this.currentFps);
+  }
+
+  public getCharacterMetrics(): {
+    normalizeScale: number;
+    normalizeOffset: [number, number, number];
+    capsule: { radius: number; halfSegment: number; center: [number, number, number] };
+  } {
+    const activeModel = this.pendingRawModel ?? this.rig.rootGroup;
+    const scale = Number(activeModel.userData?.importNormalizationScale) || 1;
+    const pivot = activeModel.userData?.importOriginalPivot;
+    const offset: [number, number, number] =
+      Array.isArray(pivot) && pivot.length === 3
+        ? [Number(pivot[0]) || 0, Number(pivot[1]) || 0, Number(pivot[2]) || 0]
+        : [0, 0, 0];
+    const cap = this.importedModelCapsule;
+    const radius = Number(cap?.userData?.radius) || 0.35;
+    const halfSegment = Number(cap?.userData?.halfSegment) || 0.55;
+    const center: [number, number, number] = cap
+      ? [
+          Number(cap.position.x.toFixed(3)),
+          Number(cap.position.y.toFixed(3)),
+          Number(cap.position.z.toFixed(3)),
+        ]
+      : [0, Number((radius + halfSegment).toFixed(3)), 0];
+    return {
+      normalizeScale: Number(scale.toFixed(4)),
+      normalizeOffset: offset,
+      capsule: {
+        radius: Number(radius.toFixed(3)),
+        halfSegment: Number(halfSegment.toFixed(3)),
+        center,
+      },
+    };
+  }
+
   public setSkeletonVisible(visible: boolean) {
     if (this.skeletonHelper) this.skeletonHelper.visible = visible;
   }
+
+  public setRigEditorEnabled(enabled: boolean) { this.rigEditor.setEnabled(enabled); }
+  public selectRigBone(name: string | null) { this.rigEditor.selectBone(name); }
+  public setRigTransformMode(mode: 'translate' | 'rotate') { this.rigEditor.setTransformMode(mode); }
+  public setRigMirror(enabled: boolean) { this.rigEditor.setMirror(enabled); }
+  public setRigOnlySelectedBone(enabled: boolean) { this.rigEditor.setOnlySelectedBone(enabled); }
+  public setRigDisplayScale(scale: number) { this.rigEditor.setDisplayScale(scale); }
+  public setRigXray(enabled: boolean) { this.rigEditor.setXray(enabled); }
+  public setRigVisibilityGroup(group: RigVisibilityGroup, visible: boolean) { this.rigEditor.setVisibilityGroup(group, visible); }
+  public setRigIsolatedMesh(name: string | null) { this.rigEditor.setIsolatedMesh(name); }
+  public setRigHeatmapBone(name: string | null) { this.rigEditor.setHeatmapBone(name); }
+  public getRigMeshNames() { return this.rigEditor.getMeshNames(); }
+  public getRigBoneDistances(name: string) { return this.rigEditor.getBoneDistances(name); }
+  public renameRigBone(name: string, nextName: string) { this.rigEditor.renameBone(name, nextName); }
+  public addRigBone(name: string, parentName: string) { return this.rigEditor.addBone(name, parentName); }
+  public deleteRigBone(name: string) { this.rigEditor.deleteBone(name); }
+  public reparentRigBone(name: string, parentName: string) { this.rigEditor.reparentBone(name, parentName); }
+  public snapRigBone(name: string) { this.rigEditor.snapBoneToNearestMesh(name); }
+  public resetRigBone(name: string) { this.rigEditor.resetBone(name); }
+  public resetRig() { this.rigEditor.resetAll(); }
+  public undoRigEdit() { this.rigEditor.undo(); }
+  public redoRigEdit() { this.rigEditor.redo(); }
+  public getRigUndoState() { return { undo: this.rigEditor.undoCount, redo: this.rigEditor.redoCount }; }
+  public reskinRigBoneRegion(name: string) { return this.rigEditor.reskinBoneRegion(name); }
 
   public setSocketGizmosVisible(visible: boolean) {
     this.sockets.setGizmosVisible(visible);
@@ -331,8 +530,38 @@ export class StudioEngine {
   }
 
   public setEquippedProp(propId: PropWeaponId) {
+    if (!this.hasValidRig()) return;
     this.transformControls.detach();
     this.sockets.equipWeaponProp(propId);
+  }
+
+  public async equipCustomItemGlb(file: File, socketName: string): Promise<string> {
+    if (!this.hasValidRig()) throw new Error('Cần rig nhân vật trước khi gắn vật phẩm.');
+    const buffer = await file.arrayBuffer();
+    const loader = new GLTFLoader();
+    const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+      loader.parse(buffer, '', resolve, reject);
+    });
+    const group = gltf.scene;
+    group.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        obj.castShadow = true;
+        obj.receiveShadow = true;
+      }
+    });
+    const box = new THREE.Box3().setFromObject(group);
+    const size = box.getSize(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z);
+    if (maxDim > 2.5 || (maxDim > 0 && maxDim < 0.08)) {
+      const targetScale = 1.0 / maxDim;
+      group.scale.multiplyScalar(targetScale);
+    }
+    this.transformControls.detach();
+    const ok = this.sockets.attachCustomPropToSocket(group, socketName);
+    if (!ok) {
+      throw new Error(this.sockets.getWarningMessage() ?? 'Không gắn được vật phẩm vào socket.');
+    }
+    return file.name;
   }
 
   public setVfxData(presets: VfxPreset[], bindings: VfxBinding[]) {
@@ -358,6 +587,14 @@ export class StudioEngine {
   }
 
   public selectClip(clipName: string) {
+    this.selectClipWithOptions(clipName);
+  }
+
+  public selectClipWithOptions(
+    clipName: string,
+    options?: { loop?: boolean; speed?: number }
+  ) {
+    if (!this.hasValidRig() || !this.mixer) return;
     const norm = normalizeClipName(clipName);
     const clip = this.rig.clips.find((c) => normalizeClipName(c.name) === norm) ?? this.rig.clips[0];
     if (!clip) return;
@@ -366,7 +603,15 @@ export class StudioEngine {
     this.mixer.stopAllAction();
     this.currentAction = this.mixer.clipAction(clip);
     this.currentAction.reset();
-    this.currentAction.setLoop(THREE.LoopRepeat, Infinity);
+    const shouldLoop = options?.loop ?? true;
+    this.currentAction.setLoop(
+      shouldLoop ? THREE.LoopRepeat : THREE.LoopOnce,
+      shouldLoop ? Infinity : 1
+    );
+    this.currentAction.clampWhenFinished = !shouldLoop;
+    if (options?.speed !== undefined) {
+      this.playbackSpeed = options.speed;
+    }
     this.currentAction.play();
     this.currentAction.paused = !this.isPlaying;
     this.prevClipTime = 0;
@@ -374,7 +619,53 @@ export class StudioEngine {
     this.emitPlayback();
   }
 
+  public crossFadeToClip(
+    clipName: string,
+    fadeDurationSec: number,
+    loop = true,
+    speed = 1
+  ): { clipDuration: number } | null {
+    if (!this.hasValidRig() || !this.mixer) return null;
+    const norm = normalizeClipName(clipName);
+    const clip = this.rig.clips.find((c) => normalizeClipName(c.name) === norm);
+    if (!clip) return null;
+
+    const nextAction = this.mixer.clipAction(clip);
+    nextAction.enabled = true;
+    nextAction.reset();
+    nextAction.setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce, loop ? Infinity : 1);
+    nextAction.clampWhenFinished = !loop;
+    nextAction.setEffectiveTimeScale(speed);
+    nextAction.setEffectiveWeight(1);
+    nextAction.play();
+
+    if (this.currentAction && this.currentAction !== nextAction) {
+      const fade = Math.max(0.01, fadeDurationSec);
+      this.currentAction.crossFadeTo(nextAction, fade, false);
+    }
+
+    this.currentAction = nextAction;
+    this.currentClipName = norm;
+    this.isPlaying = true;
+    this.playbackSpeed = 1; // effectiveTimeScale on action handles speed
+    this.prevClipTime = 0;
+    this.emitPlayback();
+    return { clipDuration: clip.duration };
+  }
+
+  public getCurrentActionProgress(): { normalizedTime: number; timeSec: number; durationSec: number } {
+    if (!this.currentAction) return { normalizedTime: 0, timeSec: 0, durationSec: 1 };
+    const dur = Math.max(0.001, this.currentAction.getClip().duration);
+    const t = this.currentAction.time;
+    return { normalizedTime: Math.min(1, t / dur), timeSec: t, durationSec: dur };
+  }
+
   public setPlaying(playing: boolean) {
+    if (!this.hasValidRig()) {
+      this.isPlaying = false;
+      this.emitPlayback();
+      return;
+    }
     this.isPlaying = playing;
     if (this.currentAction) {
       this.currentAction.paused = !playing;
@@ -391,14 +682,19 @@ export class StudioEngine {
     const duration = this.currentAction.getClip().duration;
     const clamped = Math.max(0, Math.min(duration, timeSec));
     this.currentAction.time = clamped;
-    this.mixer.update(0);
+    this.mixer?.update(0);
     this.prevClipTime = clamped;
     this.vfx.seek(clamped);
     this.emitPlayback();
   }
 
+  public setPlaytestKeyInputMap(map: Record<string, CombatInputType>) {
+    this.playtestKeyInputMap = { ...map };
+    this.playtest?.setKeyInputMap(map);
+  }
+
   public enterPlaytest() {
-    if (this.inPlaytest) return;
+    if (this.inPlaytest || !this.hasValidRig()) return;
     this.inPlaytest = true;
     this.transformControls.detach();
     this.controls.enabled = false;
@@ -418,8 +714,10 @@ export class StudioEngine {
         config: this.derivePlaytestClips(),
         onHudUpdate: this.callbacks.onPlaytestHud,
       });
+      this.playtest.setKeyInputMap(this.playtestKeyInputMap);
     } else {
       this.playtest.updateData(this.allMoves, this.derivePlaytestClips());
+      this.playtest.setKeyInputMap(this.playtestKeyInputMap);
     }
     this.playtest.enter();
   }
@@ -456,6 +754,8 @@ export class StudioEngine {
     detectedSockets: string[];
     clips: THREE.AnimationClip[];
     boneNames: string[];
+    warning: string | null;
+    rigValid: boolean;
   }> {
     const buffer = await file.arrayBuffer();
     const loader = new GLTFLoader();
@@ -470,15 +770,25 @@ export class StudioEngine {
     this.sockets.dispose();
     this.playtest?.dispose();
     this.playtest = null;
-    this.mixer.stopAllAction();
+    this.mixer?.stopAllAction();
+    this.mixer = null;
+    this.currentAction = null;
+    this.clearPendingTemplatePreview();
+    if (this.pendingRawModel) this.scene.remove(this.pendingRawModel);
+    this.pendingRawModel = null;
+    this.pendingRawClips = [];
     if (this.skeletonHelper) {
       this.scene.remove(this.skeletonHelper);
       this.skeletonHelper.dispose();
     }
     this.scene.remove(this.rig.rootGroup);
 
-    const rootGroup = gltf.scene as THREE.Group;
-    rootGroup.name = file.name.replace(/\.glb$/i, '');
+    const assetRoot = gltf.scene as THREE.Group;
+    const normalizedRoot = normalizeImportedModelPivot(assetRoot, file.name.replace(/\.(glb|gltf)$/i, ''));
+    const initialRigInfo = inspectAnimationRig(normalizedRoot);
+    const rootGroup = initialRigInfo.valid
+      ? cloneSkeleton(normalizedRoot) as THREE.Group
+      : normalizedRoot;
     rootGroup.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         obj.castShadow = true;
@@ -486,7 +796,7 @@ export class StudioEngine {
       }
     });
 
-    // Locate skeleton from first SkinnedMesh or collect bones
+    // Keep only real imported bones. Never add a synthetic root to a raw mesh.
     let skeleton: THREE.Skeleton | null = null;
     rootGroup.traverse((obj) => {
       if (!skeleton && (obj as THREE.SkinnedMesh).isSkinnedMesh) {
@@ -498,42 +808,60 @@ export class StudioEngine {
       rootGroup.traverse((obj) => {
         if ((obj as THREE.Bone).isBone) bones.push(obj as THREE.Bone);
       });
-      if (bones.length === 0) {
-        const fallbackBone = new THREE.Bone();
-        fallbackBone.name = 'root';
-        rootGroup.add(fallbackBone);
-        bones.push(fallbackBone);
-      }
       skeleton = new THREE.Skeleton(bones);
     }
 
-    const clips: THREE.AnimationClip[] =
-      gltf.animations && gltf.animations.length > 0 ? gltf.animations : this.rig.clips;
+    resetSkeletonToBindPose(rootGroup, skeleton);
+
+    const rigValid = hasValidRig(rootGroup);
+    const clips: THREE.AnimationClip[] = rigValid && Array.isArray(gltf.animations)
+      ? gltf.animations
+      : [];
 
     const bonesByName: Record<string, THREE.Bone> = {};
     for (const b of skeleton.bones) bonesByName[b.name] = b;
 
+    const skeletonRootBone = skeleton.bones[0] ?? new THREE.Bone();
     this.rig = {
       rootGroup,
-      skeletonRootBone: skeleton.bones[0],
+      skeletonRootBone,
       skeleton,
       bonesByName,
       clips,
       characterName: rootGroup.name,
     };
+    this.activeModelHasValidRig = rigValid;
 
     this.scene.add(rootGroup);
     this.skeletonHelper = new THREE.SkeletonHelper(rootGroup);
     this.skeletonHelper.visible = false;
     this.scene.add(this.skeletonHelper);
 
-    this.mixer = new THREE.AnimationMixer(rootGroup);
-    this.sockets = new WeaponSockets(skeleton, 'default');
-    const detectedSockets = this.sockets.adoptSocketsFromImportedRoot(rootGroup);
-    this.poseController.setSkeleton(skeleton, this.currentSkeletonType);
+    this.mixer = rigValid ? new THREE.AnimationMixer(rootGroup) : null;
+    this.sockets = new WeaponSockets(skeleton, 'default', rigValid);
+    const detectedSockets = rigValid ? this.sockets.adoptSocketsFromImportedRoot(rootGroup) : [];
+    if (rigValid) this.poseController.setSkeleton(skeleton, this.currentSkeletonType);
+    this.rigEditor.setRig(rootGroup, skeleton, this.skeletonHelper, clips);
 
-    if (clips.length > 0) {
+    const capsuleFit = this.updateImportedModelCapsule(rootGroup);
+    const trackDiagnostics = rigValid ? remapAnimationTracksToSkeleton(skeleton, clips) : [];
+    this.logImportedModelDiagnostics(rootGroup, skeleton, clips, trackDiagnostics);
+    const trackWarnings = describeClipTrackCompatibility(trackDiagnostics);
+    const warning = !rigValid
+      ? 'Model chưa có rig. Hãy chạy Auto-Rig hoặc Rig Editor.'
+      : trackWarnings[0] ?? this.sockets.getWarningMessage();
+
+    if (rigValid && clips.length > 0) {
       this.selectClip(clips[0].name);
+    }
+
+    if (capsuleFit) {
+      console.log('[Imported model capsule fit]', {
+        radius: capsuleFit.radius,
+        halfSegment: capsuleFit.halfSegment,
+        centerWorld: capsuleFit.centerWorld.toArray(),
+        capsuleWorldPosition: capsuleFit.mesh.getWorldPosition(new THREE.Vector3()).toArray(),
+      });
     }
 
     return {
@@ -541,6 +869,8 @@ export class StudioEngine {
       detectedSockets,
       clips,
       boneNames: skeleton.bones.map((b) => b.name),
+      warning,
+      rigValid,
     };
   }
 
@@ -548,7 +878,8 @@ export class StudioEngine {
 
   public getBoneHierarchy(): { name: string; parentName: string | null; depth: number }[] {
     const out: { name: string; parentName: string | null; depth: number }[] = [];
-    for (const b of this.rig.skeleton.bones) {
+    const activeSkeleton = this.pendingTemplateSkeleton?.skeleton ?? this.rig.skeleton;
+    for (const b of activeSkeleton.bones) {
       let depth = 0;
       let curr: THREE.Object3D | null = b.parent;
       while (curr && (curr as THREE.Bone).isBone) {
@@ -566,8 +897,18 @@ export class StudioEngine {
   }
 
   public async stageModelForAutoRig(file: File | 'sample'): Promise<ModelAnalysisReport> {
+    this.exitPlaytest();
+    this.exitPoseAnimateMode();
+    this.mixer?.stopAllAction();
+    this.mixer = null;
+    this.currentAction = null;
+    this.activeModelHasValidRig = false;
+    this.hitboxes.dispose();
+    this.stagedOldHelperVisibility = this.skeletonHelper?.visible ?? null;
+    if (this.skeletonHelper) this.skeletonHelper.visible = false;
     let group: THREE.Group;
     let modelName: string;
+    let importedClips: THREE.AnimationClip[] = [];
 
     if (file === 'sample') {
       group = buildUnriggedSampleMesh();
@@ -578,9 +919,9 @@ export class StudioEngine {
       const gltf = await new Promise<any>((resolve, reject) => {
         loader.parse(buffer, '', resolve, reject);
       });
-      group = gltf.scene as THREE.Group;
+      importedClips = Array.isArray(gltf.animations) ? gltf.animations : [];
       modelName = file.name.replace(/\.(glb|gltf)$/i, '');
-      group.name = modelName;
+      group = normalizeImportedModelPivot(gltf.scene as THREE.Group, modelName);
     }
 
     group.traverse((obj) => {
@@ -593,72 +934,219 @@ export class StudioEngine {
     const report = analyzeImportedModel(group, modelName);
 
     // Clear previous staged raw model if any
+    this.clearPendingTemplatePreview();
     if (this.pendingRawModel) {
       this.scene.remove(this.pendingRawModel);
     }
     this.pendingRawModel = group;
+    this.pendingRawClips = importedClips;
     this.rig.rootGroup.visible = false;
     this.scene.add(group);
+    this.updateImportedModelCapsule(group);
+    const stagedBones: THREE.Bone[] = [];
+    group.traverse((obj) => {
+      if ((obj as THREE.Bone).isBone) stagedBones.push(obj as THREE.Bone);
+    });
+    const stagedSkeleton = new THREE.Skeleton(stagedBones);
+    this.logImportedModelDiagnostics(group, stagedSkeleton, importedClips);
     return report;
   }
 
+  public previewAutoRigSkeleton(
+    skeletonType: SkeletonType,
+    templateOptions?: { templateId?: RigTemplateId; extras?: RigExtras; headStiffness?: number }
+  ) {
+    const targetGroup = this.pendingRawModel;
+    if (!targetGroup) throw new Error('Nạp model trước khi dựng template rig.');
+    if (skeletonType === 'none') throw new Error('Chọn template hoặc dùng skeleton có sẵn.');
+    this.clearPendingTemplatePreview();
+    const report = analyzeImportedModel(targetGroup, targetGroup.name);
+    const bounds = getRigModelBounds(targetGroup);
+    const center = bounds.getCenter(new THREE.Vector3());
+    const modelHeight = bounds.getSize(new THREE.Vector3()).y;
+    const preview = buildTemplateSkeleton(skeletonType, Math.max(0.6, modelHeight || report.heightMeters || 1.75), {
+      ...templateOptions,
+      rootOrigin: bounds.isEmpty() ? [0, 0, 0] : [center.x, bounds.min.y, center.z],
+    });
+    targetGroup.add(preview.rootBone);
+    targetGroup.updateMatrixWorld(true);
+    this.updateImportedModelCapsule(targetGroup);
+    this.pendingTemplateSkeleton = preview;
+    this.stagedSkeletonHelper = new THREE.SkeletonHelper(targetGroup);
+    this.stagedSkeletonHelper.visible = true;
+    this.scene.add(this.stagedSkeletonHelper);
+    this.rigEditor.setRig(targetGroup, preview.skeleton, this.stagedSkeletonHelper, this.pendingRawClips);
+    this.callbacks.onRigStructureChanged?.();
+  }
+
+  private clearPendingTemplatePreview(removeBone = true) {
+    if (removeBone && this.pendingTemplateSkeleton?.rootBone.parent) {
+      this.pendingTemplateSkeleton.rootBone.removeFromParent();
+    }
+    if (this.stagedSkeletonHelper) {
+      this.scene.remove(this.stagedSkeletonHelper);
+      this.stagedSkeletonHelper.dispose();
+      this.stagedSkeletonHelper = null;
+    }
+    this.pendingTemplateSkeleton = null;
+  }
+
   public cancelStagedAutoRig() {
+    this.clearPendingTemplatePreview();
     if (this.pendingRawModel) {
       this.scene.remove(this.pendingRawModel);
       this.pendingRawModel = null;
     }
+    this.pendingRawClips = [];
     this.rig.rootGroup.visible = true;
+    this.activeModelHasValidRig = hasValidRig(this.rig.rootGroup);
+    this.mixer = this.activeModelHasValidRig ? new THREE.AnimationMixer(this.rig.rootGroup) : null;
+    if (this.skeletonHelper && this.stagedOldHelperVisibility !== null) {
+      this.skeletonHelper.visible = this.stagedOldHelperVisibility;
+    }
+    this.stagedOldHelperVisibility = null;
+    this.updateImportedModelCapsule(this.rig.rootGroup);
+    if (this.skeletonHelper) this.rigEditor.setRig(this.rig.rootGroup, this.rig.skeleton, this.skeletonHelper, this.rig.clips);
+    if (this.activeModelHasValidRig) this.selectClip(this.currentClipName);
+    this.callbacks.onRigStructureChanged?.();
   }
 
-  public executeAutoRig(skeletonType: SkeletonType): {
+  public executeAutoRig(
+    skeletonType: SkeletonType,
+    useExistingSkeleton = false,
+    templateOptions?: { templateId?: RigTemplateId; extras?: RigExtras; headStiffness?: number }
+  ): {
     summary: RigQualitySummary;
     boneNames: string[];
     clips: THREE.AnimationClip[];
     characterName: string;
   } {
     const targetGroup = this.pendingRawModel ?? this.rig.rootGroup;
-    this.pendingRawModel = null;
-    this.currentSkeletonType = skeletonType;
+    let skeleton: THREE.Skeleton;
+    let summary: RigQualitySummary;
+    let nextSkeletonType = skeletonType;
+    const clips = this.pendingRawClips.length > 0 ? this.pendingRawClips : this.rig.clips.map((clip) => clip.clone());
+    const clipSourceSkeleton = this.pendingRawClips.length > 0
+      ? inspectExistingSkeleton(targetGroup).skeleton ?? this.rig.skeleton
+      : this.rig.skeleton;
 
-    const { skeleton, summary } = autoWeightSkinGroup(targetGroup, skeletonType);
-
-    if (targetGroup !== this.rig.rootGroup) {
-      this.exitPlaytest();
-      this.exitPoseAnimateMode();
-      this.transformControls.detach();
-      this.hitboxes.dispose();
-      this.sockets.dispose();
-      this.playtest?.dispose();
-      this.playtest = null;
-      this.mixer.stopAllAction();
-      if (this.skeletonHelper) {
-        this.scene.remove(this.skeletonHelper);
-        this.skeletonHelper.dispose();
+    if (useExistingSkeleton) {
+      this.clearPendingTemplatePreview();
+      const inspection = inspectExistingSkeleton(targetGroup);
+      if (inspection.blockingIssues.length > 0 || !inspection.skeleton) {
+        throw new Error(inspection.blockingIssues.join(' '));
       }
-      this.scene.remove(this.rig.rootGroup);
+      skeleton = inspection.skeleton;
+      resetSkeletonToBindPose(targetGroup, skeleton);
+      const mappingWarnings = mapExistingBoneNamesToStandard(skeleton, clips);
+      retargetClipRotationsToSkeleton(clipSourceSkeleton, skeleton, clips);
+      retargetClipTranslationsToSkeleton(skeleton, clips);
+      summary = {
+        boneCount: skeleton.bones.length,
+        skinnedMeshCount: inspection.skinnedMeshCount,
+        softSkinnedMeshCount: inspection.skinnedMeshCount,
+        rigidMeshCount: 0,
+        unskinnedMeshNames: [],
+        skeletonType: 'human',
+        valid: true,
+        dominantVertexCounts: inspection.dominantVertexCounts,
+        blockingIssues: [],
+        warnings: [...inspection.warnings, ...mappingWarnings],
+      };
+      nextSkeletonType = 'human';
+    } else {
+      if (skeletonType === 'none') {
+        throw new Error('Chưa chọn template. Hãy chọn template hoặc dùng skeleton có sẵn.');
+      }
+      this.rigEditor.prepareForSkinning();
+      const result = autoWeightSkinGroup(targetGroup, skeletonType, {
+        ...templateOptions,
+        templateSkeleton: this.pendingTemplateSkeleton ?? undefined,
+      });
+      skeleton = result.skeleton;
+      retargetClipRotationsToSkeleton(clipSourceSkeleton, skeleton, clips);
+      retargetClipTranslationsToSkeleton(skeleton, clips, true);
+      summary = result.summary;
+      if (!summary.valid) {
+        throw new Error(summary.blockingIssues?.join(' ') || 'Kiểm tra chất lượng rig thất bại.');
+      }
+      this.clearPendingTemplatePreview(false);
     }
 
-    targetGroup.visible = true;
+    const trackDiagnostics = remapAnimationTracksToSkeleton(skeleton, clips);
+    summary.warnings ??= [];
+    summary.warnings.push(...describeClipTrackCompatibility(trackDiagnostics));
+
+    if (this.importedModelCapsule) {
+      this.importedModelCapsule.removeFromParent();
+      this.importedModelCapsule.geometry.dispose();
+      const capsuleMaterials = Array.isArray(this.importedModelCapsule.material)
+        ? this.importedModelCapsule.material
+        : [this.importedModelCapsule.material];
+      capsuleMaterials.forEach((material) => material.dispose());
+      this.importedModelCapsule = null;
+    }
+    const riggedRoot = cloneSkeleton(targetGroup) as THREE.Group;
+    let clonedSkeleton: THREE.Skeleton | null = null;
+    riggedRoot.traverse((object) => {
+      if (!clonedSkeleton && (object as THREE.SkinnedMesh).isSkinnedMesh) {
+        clonedSkeleton = (object as THREE.SkinnedMesh).skeleton;
+      }
+    });
+    if (!clonedSkeleton || !hasValidRig(riggedRoot)) {
+      throw new Error('Model chÆ°a cÃ³ rig há»£p lá»‡ sau Auto-Rig.');
+    }
+    skeleton = clonedSkeleton;
+    resetSkeletonToBindPose(riggedRoot, skeleton);
+
+    this.exitPlaytest();
+    this.exitPoseAnimateMode();
+    this.transformControls.detach();
+    this.hitboxes.dispose();
+    this.sockets.dispose();
+    this.playtest?.dispose();
+    this.playtest = null;
+    this.mixer?.stopAllAction();
+    this.mixer = null;
+    if (this.skeletonHelper) {
+      this.scene.remove(this.skeletonHelper);
+      this.skeletonHelper.dispose();
+      this.skeletonHelper = null;
+    }
+    this.stagedOldHelperVisibility = null;
+    this.scene.remove(targetGroup);
+    this.scene.remove(this.rig.rootGroup);
+    this.scene.add(riggedRoot);
+
+    this.pendingRawModel = null;
+    this.pendingRawClips = [];
+    this.currentSkeletonType = nextSkeletonType;
+    riggedRoot.visible = true;
     const bonesByName: Record<string, THREE.Bone> = {};
     for (const b of skeleton.bones) bonesByName[b.name] = b;
 
-    const preservedClips = this.rig.clips;
+    const preservedClips = clips;
     this.rig = {
-      rootGroup: targetGroup,
+      rootGroup: riggedRoot,
       skeletonRootBone: skeleton.bones[0],
       skeleton,
       bonesByName,
       clips: preservedClips,
-      characterName: targetGroup.name || 'Rigged_Character',
+      characterName: riggedRoot.name || 'Rigged_Character',
     };
+    this.activeModelHasValidRig = true;
+    this.updateImportedModelCapsule(riggedRoot);
+    this.logImportedModelDiagnostics(riggedRoot, skeleton, clips, trackDiagnostics);
 
-    this.skeletonHelper = new THREE.SkeletonHelper(targetGroup);
+    this.skeletonHelper = new THREE.SkeletonHelper(riggedRoot);
     this.skeletonHelper.visible = true;
     this.scene.add(this.skeletonHelper);
 
-    this.mixer = new THREE.AnimationMixer(targetGroup);
+    this.mixer = new THREE.AnimationMixer(riggedRoot);
     this.sockets = new WeaponSockets(skeleton, 'default');
-    this.poseController.setSkeleton(skeleton, skeletonType);
+    this.sockets.adoptSocketsFromImportedRoot(riggedRoot);
+    this.poseController.setSkeleton(skeleton, nextSkeletonType);
+    this.rigEditor.setRig(riggedRoot, skeleton, this.skeletonHelper, preservedClips);
 
     const idle = preservedClips.find((c) => /idle/i.test(c.name)) ?? preservedClips[0];
     if (idle) this.selectClip(idle.name);
@@ -674,7 +1162,7 @@ export class StudioEngine {
   // === PHASE K & K+: POSE & KEYFRAME ANIMATOR HOOKS ===
 
   public enterPoseAnimateMode() {
-    if (this.inPoseAnimate) return;
+    if (this.inPoseAnimate || !this.hasValidRig() || !this.mixer) return;
     this.inPoseAnimate = true;
     this.exitPlaytest();
     this.hitboxes.setVisible(false);
@@ -700,7 +1188,7 @@ export class StudioEngine {
   }
 
   public setAuthoredPreview(clip: THREE.AnimationClip, playing: boolean, frame: number) {
-    if (!this.inPoseAnimate) return;
+    if (!this.inPoseAnimate || !this.mixer) return;
     this.authoredPreviewPlaying = playing;
 
     this.mixer.stopAllAction();
@@ -725,6 +1213,169 @@ export class StudioEngine {
       this.rig.clips.push(cloned);
     }
     return this.rig.clips.map((c) => ({ name: normalizeClipName(c.name), duration: c.duration }));
+  }
+
+  public renameClipInLibrary(oldName: string, newName: string) {
+    const oldNorm = normalizeClipName(oldName);
+    const newNorm = normalizeClipName(newName);
+    const clip = this.rig.clips.find((c) => normalizeClipName(c.name) === oldNorm);
+    if (clip && newNorm) {
+      clip.name = newNorm;
+      if (this.currentClipName === oldNorm) this.currentClipName = newNorm;
+    }
+  }
+
+  public duplicateClipInLibrary(sourceName: string, newName: string): THREE.AnimationClip | null {
+    const srcNorm = normalizeClipName(sourceName);
+    const newNorm = normalizeClipName(newName);
+    const src = this.rig.clips.find((c) => normalizeClipName(c.name) === srcNorm);
+    if (!src || !newNorm) return null;
+    const copy = src.clone();
+    copy.name = newNorm;
+    this.rig.clips.push(copy);
+    return copy;
+  }
+
+  public deleteClipFromLibrary(clipName: string) {
+    const norm = normalizeClipName(clipName);
+    const idx = this.rig.clips.findIndex((c) => normalizeClipName(c.name) === norm);
+    if (idx >= 0) {
+      const [removed] = this.rig.clips.splice(idx, 1);
+      this.mixer?.uncacheClip(removed);
+    }
+  }
+
+  public trimClipInLibrary(
+    clipName: string,
+    startSec: number,
+    endSec: number
+  ): THREE.AnimationClip | null {
+    const norm = normalizeClipName(clipName);
+    const idx = this.rig.clips.findIndex((c) => normalizeClipName(c.name) === norm);
+    if (idx < 0) return null;
+    const src = this.rig.clips[idx];
+    const clampedStart = Math.max(0, Math.min(src.duration - 0.05, startSec));
+    const clampedEnd = Math.max(clampedStart + 0.05, Math.min(src.duration, endSec));
+    const newDuration = Number((clampedEnd - clampedStart).toFixed(4));
+
+    const trimmedTracks: THREE.KeyframeTrack[] = [];
+    for (const track of src.tracks) {
+      const valueSize = track.getValueSize();
+      const times: number[] = [];
+      const values: number[] = [];
+
+      // Sample exact start boundary
+      const startSample = this.sampleTrackAtTime(track, clampedStart, valueSize);
+      times.push(0);
+      values.push(...startSample);
+
+      for (let i = 0; i < track.times.length; i++) {
+        const t = track.times[i];
+        if (t > clampedStart + 1e-4 && t < clampedEnd - 1e-4) {
+          times.push(Number((t - clampedStart).toFixed(4)));
+          for (let k = 0; k < valueSize; k++) {
+            values.push(track.values[i * valueSize + k]);
+          }
+        }
+      }
+
+      // Sample exact end boundary
+      const endSample = this.sampleTrackAtTime(track, clampedEnd, valueSize);
+      times.push(newDuration);
+      values.push(...endSample);
+
+      const TrackCtor = track.constructor as new (
+        name: string,
+        times: ArrayLike<number>,
+        values: ArrayLike<number>
+      ) => THREE.KeyframeTrack;
+      trimmedTracks.push(new TrackCtor(track.name, times, values));
+    }
+
+    const trimmed = new THREE.AnimationClip(src.name, newDuration, trimmedTracks);
+    this.mixer?.uncacheClip(src);
+    this.rig.clips[idx] = trimmed;
+    return trimmed;
+  }
+
+  private sampleTrackAtTime(
+    track: THREE.KeyframeTrack,
+    timeSec: number,
+    valueSize: number
+  ): number[] {
+    if (track.times.length === 0) return new Array(valueSize).fill(0);
+    if (timeSec <= track.times[0]) {
+      return Array.from(track.values.slice(0, valueSize));
+    }
+    const lastIdx = track.times.length - 1;
+    if (timeSec >= track.times[lastIdx]) {
+      return Array.from(track.values.slice(lastIdx * valueSize, (lastIdx + 1) * valueSize));
+    }
+    const interp = track.createInterpolant();
+    const out = interp.evaluate(timeSec);
+    return Array.from(out.slice(0, valueSize));
+  }
+
+  public async importExternalClipFile(file: File): Promise<{
+    clips: THREE.AnimationClip[];
+    matchedTracks: number;
+    totalTracks: number;
+    warnings: string[];
+  }> {
+    if (!this.hasValidRig()) {
+      throw new Error('Cần rig nhân vật trước khi nhập animation clip.');
+    }
+    const buffer = await file.arrayBuffer();
+    const lower = file.name.toLowerCase();
+    let rawClips: THREE.AnimationClip[] = [];
+
+    if (lower.endsWith('.fbx')) {
+      const fbxLoader = new FBXLoader();
+      const fbxGroup = fbxLoader.parse(buffer, '');
+      rawClips = Array.isArray((fbxGroup as { animations?: THREE.AnimationClip[] }).animations)
+        ? (fbxGroup as { animations: THREE.AnimationClip[] }).animations
+        : [];
+    } else {
+      const gltfLoader = new GLTFLoader();
+      const gltf = await new Promise<{ animations?: THREE.AnimationClip[] }>((resolve, reject) => {
+        gltfLoader.parse(buffer, '', resolve, reject);
+      });
+      rawClips = Array.isArray(gltf.animations) ? gltf.animations : [];
+    }
+
+    if (rawClips.length === 0) {
+      throw new Error(`Không tìm thấy animation clip nào trong "${file.name}".`);
+    }
+
+    const clonedClips = rawClips.map((c, idx) => {
+      const clone = c.clone();
+      clone.name = normalizeClipName(
+        c.name && c.name !== 'mixamo.com'
+          ? c.name
+          : `${file.name.replace(/\.(glb|gltf|fbx)$/i, '')}_${idx + 1}`
+      );
+      return clone;
+    });
+
+    const diagnostics = remapAnimationTracksToSkeleton(this.rig.skeleton, clonedClips);
+    let matchedTracks = 0;
+    let totalTracks = 0;
+    for (const d of diagnostics) {
+      matchedTracks += d.matchedTrackCount;
+      totalTracks += d.totalTrackCount;
+    }
+    const warnings = describeClipTrackCompatibility(diagnostics);
+
+    for (const clip of clonedClips) {
+      this.saveAuthoredClipToLibrary(clip);
+    }
+
+    return {
+      clips: clonedClips,
+      matchedTracks,
+      totalTracks,
+      warnings,
+    };
   }
 
   public applySocketDefs(defs: SocketDef[]) {
@@ -771,16 +1422,26 @@ export class StudioEngine {
   private tick = () => {
     if (this.disposed) return;
     const now = performance.now();
+    const capsuleModel = this.importedModelCapsule?.parent;
+    if (capsuleModel) {
+      capsuleModel.getWorldScale(this.currentImportedModelScale);
+      if (capsuleModel && this.currentImportedModelScale.distanceToSquared(this.importedModelCapsuleScale) > 1e-12) {
+        this.updateImportedModelCapsule(capsuleModel);
+      }
+    }
+    this.rigEditor?.tick();
     const realDelta = Math.min(0.05, Math.max(0.0001, (now - this.lastTimestamp) / 1000));
     this.lastTimestamp = now;
+    const instFps = 1 / Math.max(0.001, realDelta);
+    this.currentFps = this.currentFps * 0.9 + instFps * 0.1;
 
     if (this.inPlaytest && this.playtest) {
       this.playtest.update(realDelta);
     } else if (this.inPoseAnimate) {
       this.controls.update();
+      if (this.authoredPreviewAction) this.mixer?.update(this.authoredPreviewPlaying ? realDelta : 0);
       if (this.authoredPreviewPlaying && this.authoredPreviewAction) {
         const clip = this.authoredPreviewAction.getClip();
-        this.mixer.update(realDelta);
         if (this.authoredPreviewAction.time >= clip.duration) {
           this.authoredPreviewAction.time = 0;
         }
@@ -794,14 +1455,13 @@ export class StudioEngine {
       }
     } else {
       this.controls.update();
+      this.mixer?.update(this.currentAction && this.isPlaying ? realDelta * this.playbackSpeed : 0);
 
       if (this.currentAction) {
         const clip = this.currentAction.getClip();
         const duration = clip.duration;
-        const dt = this.isPlaying ? realDelta * this.playbackSpeed : 0;
 
         if (this.isPlaying) {
-          this.mixer.update(dt);
           if (this.currentAction.time >= duration) {
             this.currentAction.time = 0;
           }
@@ -837,9 +1497,19 @@ export class StudioEngine {
     canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
     this.poseController.dispose();
+    this.rigEditor.dispose();
     this.playtest?.dispose();
     this.hitboxes.dispose();
     this.sockets.dispose();
+    if (this.importedModelCapsule) {
+      this.importedModelCapsule.removeFromParent();
+      this.importedModelCapsule.geometry.dispose();
+      const materials = Array.isArray(this.importedModelCapsule.material)
+        ? this.importedModelCapsule.material
+        : [this.importedModelCapsule.material];
+      materials.forEach((material) => material.dispose());
+      this.importedModelCapsule = null;
+    }
     this.vfx.dispose();
     this.transformControls.dispose();
     this.controls.dispose();

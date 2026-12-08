@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { mapBoneNameForExport } from './combatMath';
 import { PROP_CATALOG } from './RigBuilder';
 import type { BoneNamingMode, PropWeaponId, SocketDef, StandardSocketName } from './types';
+import { boneNamesMatch, normBoneName } from '../rigging/BoneNameUtils';
 
 export enum PropSide {
   Right = 'Right',
@@ -14,30 +15,8 @@ export enum PropSide {
  */
 export const HandBoneResolver = {
   resolve(skeleton: THREE.Skeleton, side: PropSide): THREE.Bone | null {
-    const patterns =
-      side === PropSide.Right
-        ? [
-            /^hand_r$/i,
-            /^hand\.r$/i,
-            /^def-hand\.r$/i,
-            /^mixamorig:?righthand$/i,
-            /right.*hand/i,
-            /hand.*r$/i,
-          ]
-        : [
-            /^hand_l$/i,
-            /^hand\.l$/i,
-            /^def-hand\.l$/i,
-            /^mixamorig:?lefthand$/i,
-            /left.*hand/i,
-            /hand.*l$/i,
-          ];
-
-    for (const regex of patterns) {
-      const match = skeleton.bones.find((b) => regex.test(b.name));
-      if (match) return match;
-    }
-    return null;
+    const standardName = side === PropSide.Right ? 'hand_r' : 'hand_l';
+    return skeleton.bones.find((bone) => boneNamesMatch(bone.name, standardName)) ?? null;
   },
 
   resolveByPatterns(skeleton: THREE.Skeleton, patterns: RegExp[]): THREE.Bone | null {
@@ -45,7 +24,7 @@ export const HandBoneResolver = {
       const match = skeleton.bones.find((b) => regex.test(b.name));
       if (match) return match;
     }
-    return skeleton.bones[0] ?? null;
+    return null;
   },
 };
 
@@ -58,11 +37,12 @@ export class WeaponSockets {
   private boneNaming: BoneNamingMode = 'default';
   private gizmosVisible = true;
   private hasPropWarning = false;
+  private warningMessage: string | null = null;
 
-  constructor(skeleton: THREE.Skeleton, boneNaming: BoneNamingMode = 'default') {
+  constructor(skeleton: THREE.Skeleton, boneNaming: BoneNamingMode = 'default', enabled = true) {
     this.skeleton = skeleton;
     this.boneNaming = boneNaming;
-    this.autoBuildSockets();
+    if (enabled) this.autoBuildSockets();
   }
 
   public setBoneNaming(mode: BoneNamingMode) {
@@ -71,6 +51,10 @@ export class WeaponSockets {
 
   public getHasPropWarning(): boolean {
     return this.hasPropWarning;
+  }
+
+  public getWarningMessage(): string | null {
+    return this.warningMessage;
   }
 
   public getEquippedPropId(): PropWeaponId {
@@ -137,19 +121,19 @@ export class WeaponSockets {
   }
 
   public autoBuildSockets() {
-    const handR = HandBoneResolver.resolve(this.skeleton, PropSide.Right) ?? this.skeleton.bones[0];
-    const handL = HandBoneResolver.resolve(this.skeleton, PropSide.Left) ?? this.skeleton.bones[0];
+    const handR = HandBoneResolver.resolve(this.skeleton, PropSide.Right);
+    const handL = HandBoneResolver.resolve(this.skeleton, PropSide.Left);
     const chest =
       HandBoneResolver.resolveByPatterns(this.skeleton, [/^chest$/i, /spine2/i, /spine_02/i, /spine/i]) ??
-      this.skeleton.bones[0];
+      null;
     const root =
       HandBoneResolver.resolveByPatterns(this.skeleton, [/^root$/i, /^hips$/i, /mixamorig:?hips/i]) ??
-      this.skeleton.bones[0];
+      null;
 
-    this.createOrAttachSocket('socket_hand_r', handR, [0, -0.05, 0.02], [0, 0, 0], 0xf59e0b);
-    this.createOrAttachSocket('socket_hand_l', handL, [0, -0.05, 0.02], [0, 0, 0], 0x38bdf8);
-    this.createOrAttachSocket('socket_chest', chest, [0, 0.12, 0.12], [0, 0, 0], 0x10b981);
-    this.createOrAttachSocket('socket_root', root, [0, 0, 0], [0, 0, 0], 0xa855f7);
+    if (handR) this.createOrAttachSocket('socket_hand_r', handR, [0, -0.05, 0.02], [0, 0, 0], 0xf59e0b);
+    if (handL) this.createOrAttachSocket('socket_hand_l', handL, [0, -0.05, 0.02], [0, 0, 0], 0x38bdf8);
+    if (chest) this.createOrAttachSocket('socket_chest', chest, [0, 0.12, 0.12], [0, 0, 0], 0x10b981);
+    if (root) this.createOrAttachSocket('socket_root', root, [0, 0, 0], [0, 0, 0], 0xa855f7);
 
     this.equipWeaponProp(this.equippedPropId);
   }
@@ -161,12 +145,18 @@ export class WeaponSockets {
   public equipWeaponProp(propId: PropWeaponId) {
     this.equippedPropId = propId;
     const handSocket = this.socketObjects.get('socket_hand_r');
-    if (!handSocket) return;
 
     if (this.equippedProp && this.equippedProp.parent) {
       this.equippedProp.parent.remove(this.equippedProp);
       this.disposeObject(this.equippedProp);
       this.equippedProp = null;
+    }
+
+    if (!handSocket) {
+      this.hasPropWarning = true;
+      this.warningMessage = 'Không tìm thấy xương tay phải; không thể gắn vũ khí. Hãy kiểm tra Rig Editor.';
+      console.warn(this.warningMessage, this.skeleton.bones.map((bone) => bone.name));
+      return;
     }
 
     const oldBase = this.socketObjects.get('socket_weapon_base');
@@ -176,15 +166,21 @@ export class WeaponSockets {
 
     if (propId === 'none') {
       this.hasPropWarning = true;
-      const handR = HandBoneResolver.resolve(this.skeleton, PropSide.Right) ?? this.skeleton.bones[0];
+      this.warningMessage = 'Chưa chọn vũ khí; socket đòn đánh vẫn được đặt trên tay phải.';
+      const handR = HandBoneResolver.resolve(this.skeleton, PropSide.Right);
+      if (!handR) return;
       this.createOrAttachSocket('socket_weapon_base', handR, [0, -0.06, 0.08], [0, 0, 0], 0xef4444);
       this.createOrAttachSocket('socket_weapon_tip', handR, [0, -0.06, 0.55], [0, 0, 0], 0xf43f5e);
       return;
     }
 
     this.hasPropWarning = false;
+    this.warningMessage = null;
     const item = PROP_CATALOG.find((p) => p.id === propId) ?? PROP_CATALOG[1];
     const propGroup = item.createMesh();
+    propGroup.position.set(0, 0, 0);
+    propGroup.rotation.set(0, 0, 0);
+    propGroup.scale.set(1, 1, 1);
     handSocket.add(propGroup);
     this.equippedProp = propGroup;
 
@@ -239,13 +235,106 @@ export class WeaponSockets {
   }
 
   /**
+   * Attach a custom 3D mesh group (e.g. imported weapon .glb) directly to an existing socket.
+   * Returns false if the socket does not exist (never silently falls back to (0,0,0)).
+   */
+  public attachCustomPropToSocket(propGroup: THREE.Group, socketName: string): boolean {
+    const targetSocket = this.socketObjects.get(socketName);
+    if (!targetSocket) {
+      this.hasPropWarning = true;
+      this.warningMessage = `Không tìm thấy socket "${socketName}" để gắn vật phẩm.`;
+      return false;
+    }
+
+    if (this.equippedProp && this.equippedProp.parent) {
+      this.equippedProp.parent.remove(this.equippedProp);
+      this.disposeObject(this.equippedProp);
+      this.equippedProp = null;
+    }
+
+    const oldBase = this.socketObjects.get('socket_weapon_base');
+    if (oldBase?.parent) oldBase.parent.remove(oldBase);
+    const oldTip = this.socketObjects.get('socket_weapon_tip');
+    if (oldTip?.parent) oldTip.parent.remove(oldTip);
+
+    this.hasPropWarning = false;
+    this.warningMessage = null;
+    propGroup.userData.is_mesh2motion_prop = true;
+    propGroup.position.set(0, 0, 0);
+    propGroup.rotation.set(0, 0, 0);
+    targetSocket.add(propGroup);
+    this.equippedProp = propGroup;
+
+    propGroup.updateMatrixWorld(true);
+    const localBox = new THREE.Box3().setFromObject(propGroup);
+    const size = localBox.getSize(new THREE.Vector3());
+    const center = localBox.getCenter(new THREE.Vector3());
+    let basePos: [number, number, number] = [center.x, localBox.min.y + size.y * 0.15, center.z];
+    let tipPos: [number, number, number] = [center.x, localBox.max.y, center.z];
+    if (size.x > size.y && size.x > size.z) {
+      basePos = [localBox.min.x + size.x * 0.15, center.y, center.z];
+      tipPos = [localBox.max.x, center.y, center.z];
+    } else if (size.z > size.y && size.z > size.x) {
+      basePos = [center.x, center.y, localBox.min.z + size.z * 0.15];
+      tipPos = [center.x, center.y, localBox.max.z];
+    }
+
+    const baseSocket = new THREE.Object3D();
+    baseSocket.name = 'socket_weapon_base';
+    baseSocket.userData.is_combat_socket = true;
+    baseSocket.position.set(...basePos);
+    propGroup.add(baseSocket);
+    baseSocket.add(this.makeGizmoMarker(0xef4444, 0.045));
+
+    const tipSocket = new THREE.Object3D();
+    tipSocket.name = 'socket_weapon_tip';
+    tipSocket.userData.is_combat_socket = true;
+    tipSocket.position.set(...tipPos);
+    propGroup.add(tipSocket);
+    tipSocket.add(this.makeGizmoMarker(0xf43f5e, 0.055));
+
+    this.socketObjects.set('socket_weapon_base', baseSocket);
+    this.socketObjects.set('socket_weapon_tip', tipSocket);
+    return true;
+  }
+
+  public addCustomSocket(name: string, boneName: string): boolean {
+    const normalized = normBoneName(boneName);
+    const bone = this.skeleton.bones.find((b) => normBoneName(b.name) === normalized);
+    if (!bone || !name.trim()) return false;
+    const safeName = name.trim().startsWith('socket_') ? name.trim() : `socket_${name.trim()}`;
+    this.createOrAttachSocket(safeName, bone, [0, 0, 0], [0, 0, 0], 0x38bdf8);
+    return true;
+  }
+
+  public removeSocket(name: string): boolean {
+    const sock = this.socketObjects.get(name);
+    if (!sock) return false;
+    if (sock.parent) sock.parent.remove(sock);
+    this.disposeObject(sock);
+    this.socketObjects.delete(name);
+    this.socketGizmos.delete(name);
+    return true;
+  }
+
+  /**
    * Rebind a socket onto a different bone from the skeleton.
    */
   public rebindSocketToBone(socketName: string, boneName: string) {
-    const socket = this.socketObjects.get(socketName);
-    const bone = this.skeleton.bones.find((b) => b.name === boneName);
-    if (!socket || !bone) return;
+    const normalizedName = normBoneName(boneName);
+    const bone = this.skeleton.bones.find((candidate) => normBoneName(candidate.name) === normalizedName);
+    if (!bone) return;
+    let socket = this.socketObjects.get(socketName);
+    if (!socket && socketName === 'socket_hand_r') {
+      socket = this.createOrAttachSocket(socketName, bone, [0, -0.05, 0.02], [0, 0, 0], 0xf59e0b);
+    }
+    if (!socket) return;
     bone.add(socket);
+    if (socketName === 'socket_hand_r') {
+      this.hasPropWarning = false;
+      this.warningMessage = null;
+      this.equipWeaponProp(this.equippedPropId);
+    }
   }
 
   public updateSocketTransform(
@@ -267,7 +356,8 @@ export class WeaponSockets {
         def.name !== 'socket_weapon_base' &&
         def.name !== 'socket_weapon_tip'
       ) {
-        const bone = this.skeleton.bones.find((b) => b.name === def.bone);
+        const normalizedName = normBoneName(def.bone);
+        const bone = this.skeleton.bones.find((candidate) => normBoneName(candidate.name) === normalizedName);
         if (bone) {
           bone.add(socket);
         }

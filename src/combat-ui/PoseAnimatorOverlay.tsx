@@ -209,9 +209,12 @@ export const PoseAnimatorOverlay: React.FC<PoseAnimatorOverlayProps> = (props) =
           </div>
         )}
         <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
-          {activeRightTab === 'ai' && props.aiPanel ? (
-            props.aiPanel
-          ) : (
+          {props.aiPanel && (
+            <div className={activeRightTab === 'ai' ? 'block' : 'hidden'}>
+              {props.aiPanel}
+            </div>
+          )}
+          {activeRightTab !== 'ai' && (
             <>
           <section className="space-y-2">
             <div className="flex items-center justify-between">

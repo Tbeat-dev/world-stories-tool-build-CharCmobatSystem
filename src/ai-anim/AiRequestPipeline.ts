@@ -25,9 +25,9 @@ export function buildPreviewPayload(system: string, user: string): AiPreviewPayl
 
 /**
  * Unified LLM request pipeline with:
- * - 60s timeout + external AbortSignal support
+ * - bounded timeout + external AbortSignal support
  * - Untrusted JSON validation
- * - Automatic retry ONCE with parse/validation errors appended (never retries fatal 4xx/safety/MAX_TOKENS)
+ * - Automatic retry ONCE with parse/validation errors appended; callers can supply a compact retry for recoverable failures
  * - Structured errorDetails for collapsible UI diagnostics
  */
 export async function runValidatedLlmPipeline<T>(params: {
@@ -39,11 +39,13 @@ export async function runValidatedLlmPipeline<T>(params: {
   maxTokens?: number;
   timeoutMs?: number;
   externalSignal?: AbortSignal;
+  compactRetry?: { system: string; user: string };
 }): Promise<AiPipelineResult<T>> {
   const timeoutMs = params.timeoutMs ?? AI_HARD_LIMITS.REQUEST_TIMEOUT_MS;
   const maxTokens = params.maxTokens ?? AI_HARD_LIMITS.MAX_TOKENS;
 
   const invokeOnce = async (
+    systemPrompt: string,
     userPrompt: string
   ): Promise<{
     raw?: unknown;
@@ -70,7 +72,7 @@ export async function runValidatedLlmPipeline<T>(params: {
 
     try {
       const raw = await params.provider.generateJson({
-        system: params.system,
+        system: systemPrompt,
         user: userPrompt,
         schema: params.schema,
         maxTokens,
@@ -81,7 +83,7 @@ export async function runValidatedLlmPipeline<T>(params: {
       if (timedOut) {
         return {
           error: `Quá thời gian chờ (${Math.round(timeoutMs / 1000)}s) khi gọi AI.`,
-          retryable: false,
+          retryable: Boolean(params.compactRetry),
         };
       }
       if (controller.signal.aborted || params.externalSignal?.aborted) {
@@ -100,8 +102,18 @@ export async function runValidatedLlmPipeline<T>(params: {
           retryable: true,
         };
       }
+      const message = err instanceof Error ? err.message : String(err);
+      if (
+        err instanceof TypeError ||
+        /failed to fetch|networkerror|network request failed|fetch failed/i.test(message)
+      ) {
+        return {
+          error: 'Không thể kết nối máy chủ AI. Hãy kiểm tra mạng hoặc máy chủ rồi thử lại.',
+          retryable: Boolean(params.compactRetry),
+        };
+      }
       return {
-        error: `Lỗi gọi AI: ${(err as Error).message}`,
+        error: `Lỗi gọi AI: ${message}`,
         retryable: false,
       };
     } finally {
@@ -111,7 +123,7 @@ export async function runValidatedLlmPipeline<T>(params: {
   };
 
   // Attempt 1
-  const first = await invokeOnce(params.user);
+  const first = await invokeOnce(params.system, params.user);
   if (first.aborted) {
     return {
       ok: false,
@@ -131,7 +143,11 @@ export async function runValidatedLlmPipeline<T>(params: {
     }
     firstErrors = check.errors;
   } else {
-    if (first.retryable === false) {
+    const compactRetryableFailure =
+      Boolean(params.compactRetry) &&
+      (first.errorDetails?.finishReason === 'MAX_TOKENS' ||
+        first.error?.startsWith('Quá thời gian chờ') === true);
+    if (first.retryable === false && !compactRetryableFailure) {
       return {
         ok: false,
         data: null,
@@ -145,11 +161,12 @@ export async function runValidatedLlmPipeline<T>(params: {
   }
 
   // Retry ONCE with parse/validation errors appended
-  const retryPrompt = `${params.user}\n\n[LẦN THỬ LẠI — SỬA LỖI]\nKết quả trước chưa hợp lệ vì các lỗi sau:\n- ${firstErrors.join(
+  const retryBase = params.compactRetry ?? { system: params.system, user: params.user };
+  const retryPrompt = `${retryBase.user}\n\n[LẦN THỬ LẠI — SỬA LỖI]\nKết quả trước chưa hợp lệ vì các lỗi sau:\n- ${firstErrors.join(
     '\n- '
   )}\nHãy sửa chính xác các lỗi trên và chỉ trả về JSON hợp lệ.`;
 
-  const second = await invokeOnce(retryPrompt);
+  const second = await invokeOnce(retryBase.system, retryPrompt);
   if (second.aborted) {
     return {
       ok: false,

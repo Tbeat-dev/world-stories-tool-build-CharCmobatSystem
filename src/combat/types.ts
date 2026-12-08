@@ -1,3 +1,5 @@
+import type { AnimSkill } from '../animation/skills/types';
+
 export type BoneNamingMode = 'default' | 'mixamo';
 
 export interface SocketDef {
@@ -94,6 +96,8 @@ export interface CombatFile {
   moves: CombatMoveDef[];
   vfxPresets: VfxPreset[];
   vfxBindings: VfxBinding[];
+  /** Optional project-owned animation skills; absent in existing v1 files. */
+  animationSkills?: AnimSkill[];
 }
 
 export interface ValidationIssue {

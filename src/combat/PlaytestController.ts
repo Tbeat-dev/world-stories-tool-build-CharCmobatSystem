@@ -18,6 +18,9 @@ export interface PlaytestHudSnapshot {
   lastDamage: number;
   comboCount: number;
   hitStopRemainingMs: number;
+  currentFrame?: number;
+  activeHitboxIds?: string[];
+  recentTraceLogs?: string[];
 }
 
 export interface PlaytestConfig {
@@ -95,6 +98,22 @@ export class PlaytestController {
 
   private onHudUpdate: (snap: PlaytestHudSnapshot) => void;
   private hudThrottle = 0;
+  private traceLogs: string[] = [];
+  private activeHitboxIds: string[] = [];
+  private keyInputMap: Record<string, CombatInputType> = {
+    KeyJ: 'light',
+    KeyK: 'heavy',
+    Space: 'dash',
+  };
+
+  public setKeyInputMap(map: Record<string, CombatInputType>) {
+    this.keyInputMap = { ...map };
+  }
+
+  private pushTrace(entry: string) {
+    const stamp = `${this.traceLogs.length + 1}`.padStart(2, '0');
+    this.traceLogs = [`[${stamp}] ${entry}`, ...this.traceLogs].slice(0, 14);
+  }
 
   constructor(params: {
     scene: THREE.Scene;
@@ -194,6 +213,9 @@ export class PlaytestController {
     this.currentMove = null;
     this.comboCount = 0;
     this.hitRegistry.clear();
+    this.traceLogs = [];
+    this.activeHitboxIds = [];
+    this.pushTrace('Playtest bắt đầu → State: Idle');
     this.vfx.seek(0);
     this.vfx.setActiveMove(null);
 
@@ -240,6 +262,9 @@ export class PlaytestController {
     if (this.state === 'Idle' || this.state === 'Run') {
       const starter = this.findStarterMove(input);
       if (starter) {
+        this.pushTrace(
+          `Input (${input}) → đặt trigger Animator → Transition → State: ${input === 'dash' ? 'Dash' : 'Attack'} → Move "${starter.name}"`
+        );
         this.startMove(starter);
         this.comboBuffer.input = null;
       }
@@ -253,9 +278,15 @@ export class PlaytestController {
   private handleKeyDown = (e: KeyboardEvent) => {
     const code = e.code;
     this.keys.add(code);
-    if (code === 'KeyJ') this.triggerInput('light');
-    else if (code === 'KeyK') this.triggerInput('heavy');
-    else if (code === 'Space') {
+    const mapped = this.keyInputMap[code];
+    if (mapped) {
+      if (code === 'Space') e.preventDefault();
+      this.triggerInput(mapped);
+    } else if (code === 'KeyJ') {
+      this.triggerInput('light');
+    } else if (code === 'KeyK') {
+      this.triggerInput('heavy');
+    } else if (code === 'Space') {
       e.preventDefault();
       this.triggerInput('dash');
     }
@@ -351,6 +382,8 @@ export class PlaytestController {
 
         if (this.state === 'Attack' && this.moveTime >= move.activeEnd) {
           this.state = 'Recover';
+          this.activeHitboxIds = [];
+          this.pushTrace(`Hết Active → State: Recover (frame ${Math.round(this.moveTime * 30)})`);
         }
 
         // Lunge during Active window for non-RM clips (or forward burst for Dash)
@@ -396,8 +429,10 @@ export class PlaytestController {
           this.startMove(nextMove);
         } else if (this.moveTime >= duration - 0.005) {
           this.currentMove = null;
+          this.activeHitboxIds = [];
           this.vfx.setActiveMove(null);
           this.state = 'Idle';
+          this.pushTrace('Hoàn tất Move → Transition về State: Idle');
           this.playLocomotionClip(this.config.idleClipName, 0.15);
           this.emitHud();
         }
@@ -462,11 +497,13 @@ export class PlaytestController {
 
       if (this.state !== 'Run') {
         this.state = 'Run';
+        this.pushTrace('Input (WASD) → Speed > 0.1 → Transition → State: Run');
         this.playLocomotionClip(this.config.runClipName, 0.14);
         this.emitHud();
       }
     } else if (this.state !== 'Idle') {
       this.state = 'Idle';
+      this.pushTrace('Dừng di chuyển → Speed = 0 → Transition → State: Idle');
       this.playLocomotionClip(this.config.idleClipName, 0.16);
       this.emitHud();
     }
@@ -478,10 +515,17 @@ export class PlaytestController {
     const hurtEnd = { x: this.dummyPos.x, y: 1.65, z: this.dummyPos.z };
     const hurtRadius = 0.38;
 
+    const newlyActive: string[] = [];
+    const prevSet = new Set(this.activeHitboxIds);
+
     for (const hb of move.hitboxes) {
       if (t < hb.startTime || t >= hb.endTime) {
         this.prevHitboxPositions.delete(hb.id);
         continue;
+      }
+      newlyActive.push(hb.id);
+      if (!prevSet.has(hb.id)) {
+        this.pushTrace(`Frame ${Math.round(t * 30)} Active → Hitbox "${hb.id}" bật (${hb.socket})`);
       }
 
       const swingKey = `${this.currentSwingId}:${hb.id}:dummy`;
@@ -559,9 +603,13 @@ export class PlaytestController {
 
         this.shakeIntensity = Math.min(0.22, 0.06 + hb.damage * 0.0025);
         this.vfx.triggerEvent('on_hit_impact', _contactVec, move.id);
+        this.pushTrace(
+          `Va chạm Dummy! Sát thương: ${hb.damage} dmg · HitStop ${hb.hitStopMs}ms · VFX on_hit_impact`
+        );
         this.emitHud();
       }
     }
+    this.activeHitboxIds = newlyActive;
   }
 
   private updateFollowCamera(realDelta: number) {
@@ -590,6 +638,9 @@ export class PlaytestController {
   }
 
   private emitHud() {
+    const currentFrame = this.currentAction
+      ? Math.round(this.currentAction.time * 30)
+      : Math.round(this.moveTime * 30);
     this.onHudUpdate({
       state: this.state,
       activeMoveName: this.currentMove?.name ?? null,
@@ -598,6 +649,9 @@ export class PlaytestController {
       lastDamage: this.lastDamage,
       comboCount: this.comboCount,
       hitStopRemainingMs: Math.round(this.hitStopRemainingSec * 1000),
+      currentFrame,
+      activeHitboxIds: [...this.activeHitboxIds],
+      recentTraceLogs: [...this.traceLogs],
     });
   }
 
