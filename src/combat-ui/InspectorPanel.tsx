@@ -95,6 +95,7 @@ interface InspectorPanelProps {
   onExportStandaloneVfxJs: () => void;
   onImportCombatJson: (file: File) => void;
   onImportGlb: (file: File) => void;
+  exportBlocked?: boolean;
 }
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
@@ -1216,7 +1217,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
               <div className="space-y-2 pt-1">
                 <button
                   type="button"
-                  disabled={props.exportFormat === 'fbx'}
+                  disabled={props.exportFormat === 'fbx' || Boolean(props.exportBlocked)}
                   onClick={props.onExportGlb}
                   className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-semibold text-xs transition-colors"
                 >

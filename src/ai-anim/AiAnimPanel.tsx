@@ -71,6 +71,11 @@ import {
   validatePoseScript,
 } from './PoseScript';
 import { solvePoseScriptToAuthoredClip } from './PoseSolver';
+import { buildRigManifest } from './RigManifest';
+import { resolveRigPromptTargets } from './RigResolver';
+import { captureSolverBoneRests } from './SecondaryMotionSolver';
+import { secondaryMotionWorker } from './SecondaryMotionWorkerClient';
+import type { RigGroup } from '../rigging/RigGroups';
 import {
   AI_HARD_LIMITS,
   type AiPreviewPayload,
@@ -96,6 +101,7 @@ interface PendingSkillGeneration {
 interface AiAnimPanelProps {
   skeleton: THREE.Skeleton | null;
   skeletonType: string;
+  rigGroups?: RigGroup[];
   bindPose: PoseSnapshotMap;
   libraryClips: THREE.AnimationClip[];
   animationSkills?: AnimSkill[];
@@ -195,6 +201,13 @@ export const AiAnimPanel: React.FC<AiAnimPanelProps> = (props) => {
   const [targetClipD, setTargetClipD] = useState<string>('__current__');
   const [optsD, setOptsD] = useState<CombatAnalysisOptions>(DEFAULT_COMBAT_ANALYSIS_OPTIONS);
   const [draftD, setDraftD] = useState<CombatAnnotationDraft | null>(null);
+
+  const rigManifest = useMemo(
+    () => buildRigManifest(props.skeleton, props.rigGroups ?? [], props.skeletonType),
+    [props.skeleton, props.rigGroups, props.skeletonType]
+  );
+  const resolvedA = useMemo(() => resolveRigPromptTargets(promptA, rigManifest), [promptA, rigManifest]);
+  const resolvedB = useMemo(() => resolveRigPromptTargets(promptB, rigManifest), [promptB, rigManifest]);
 
   const isProviderReady =
     settings.provider === 'gemini' ? geminiConfigured : settings.apiKey.trim().length > 0;
@@ -718,6 +731,59 @@ export const AiAnimPanel: React.FC<AiAnimPanelProps> = (props) => {
     } finally {
       setIsRunning(false);
       abortRef.current = null;
+    }
+  };
+
+  const handleSolveSecondaryMotionB = async () => {
+    if (!props.skeleton || resolvedB.targets.length === 0) return;
+    clearErrors();
+    setIsRunning(true);
+    try {
+      const boneChainRests = captureSolverBoneRests(props.skeleton);
+      const intent = resolvedB.motionIntent;
+      const dir: [number, number, number] =
+        intent.directionHint === 'left'
+          ? [0.7, 0.15, -0.7]
+          : intent.directionHint === 'right'
+            ? [-0.7, 0.15, -0.7]
+            : intent.directionHint === 'up'
+              ? [0, 0.75, -0.65]
+              : [0, 0.16, -1];
+      let nextClip: AuthoredClip | null = resultClipB ?? null;
+      for (const target of resolvedB.targets) {
+        const group = (props.rigGroups ?? []).find((g) => g.id === target.groupId);
+        const manifestGroup = rigManifest.groups.find((g) => g.id === target.groupId);
+        if (!group) continue;
+        const solved = await secondaryMotionWorker.solve({
+          baseClip: nextClip,
+          bindPose: props.bindPose,
+          group,
+          manifestGroup,
+          manifest: rigManifest,
+          boneChainRests,
+          wind: {
+            direction: dir,
+            speed: Math.max(1.5, (intent.windSpeed || 2.8) * intensityB),
+            gustFreq: intent.gustFreq || 1.2,
+            turbulence: intent.flutter ? 0.35 : 0.15,
+          },
+          fps: 30,
+          lengthFrames: lengthFramesB,
+          keyStepFrames: 2,
+        });
+        nextClip = solved.clip;
+      }
+      if (nextClip) {
+        setResultClipB(nextClip);
+        props.onPreviewAuthoredClip(nextClip);
+        props.onNotify(
+          `Đã giải chuyển động phụ (${resolvedB.targets.map((t) => t.name).join(', ')}).`
+        );
+      }
+    } catch (err) {
+      setAiError((err as Error).message);
+    } finally {
+      setIsRunning(false);
     }
   };
 
@@ -1402,6 +1468,23 @@ hold(frame,frames 1..8), ease(from,to,mode in|out|inout), trim(from,to), make_lo
             placeholder="vd. đi bộ → dừng → vẫy tay"
             className="w-full bg-[#181c26] border border-slate-700 rounded p-2 text-xs text-slate-100"
           />
+          {(resolvedA.targets.length > 0 || resolvedA.ambiguous.length > 0 || resolvedA.unmatchedTerms.length > 0) && (
+            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+              {resolvedA.targets.map((t) => (
+                <span key={t.groupId} className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-emerald-200">
+                  {t.name} · {t.boneIds.length}b
+                </span>
+              ))}
+              {resolvedA.ambiguous.map((a) => (
+                <span key={a.queryTerm} className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-amber-200">
+                  {a.reason}
+                </span>
+              ))}
+              {resolvedA.unmatchedTerms.length > 0 && (
+                <span className="text-slate-500">Không có nhóm: {resolvedA.unmatchedTerms.join(', ')}</span>
+              )}
+            </div>
+          )}
           <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
             <input
               type="checkbox"
@@ -1711,6 +1794,33 @@ hold(frame,frames 1..8), ease(from,to,mode in|out|inout), trim(from,to), make_lo
             placeholder="vd. vẫy tay phải rồi gật đầu"
             className="w-full bg-[#181c26] border border-slate-700 rounded p-2 text-xs text-slate-100"
           />
+          {(resolvedB.targets.length > 0 || resolvedB.ambiguous.length > 0 || resolvedB.unmatchedTerms.length > 0) && (
+            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+              {resolvedB.targets.map((t) => (
+                <span key={t.groupId} className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-emerald-200">
+                  {t.name} · {t.boneIds.length}b
+                </span>
+              ))}
+              {resolvedB.targets.length > 0 && (resolvedB.motionIntent.hasWind || resolvedB.motionIntent.swing || resolvedB.motionIntent.flap) && (
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => void handleSolveSecondaryMotionB()}
+                  className="rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40"
+                >
+                  Sinh chuyển động phụ
+                </button>
+              )}
+              {resolvedB.ambiguous.map((a) => (
+                <span key={a.queryTerm} className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-amber-200">
+                  {a.reason}
+                </span>
+              ))}
+              {resolvedB.unmatchedTerms.length > 0 && (
+                <span className="text-slate-500">Không có nhóm: {resolvedB.unmatchedTerms.join(', ')}</span>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-2 text-[11px]">
             <label className="space-y-0.5">

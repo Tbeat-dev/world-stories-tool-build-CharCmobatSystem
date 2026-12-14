@@ -1,12 +1,14 @@
 import React from 'react';
-import { X } from 'lucide-react';
+import { AlertTriangle, X } from 'lucide-react';
 import { InspectorPanel } from '../../combat-ui/InspectorPanel';
 import type { BoneNamingMode, PropWeaponId, SocketDef, ValidationResult } from '../../combat/types';
+import type { Character } from '../../store/projectTypes';
 
 interface ExportImportModalProps {
   open: boolean;
   onClose: () => void;
   modelRigValid: boolean;
+  rigGrade?: Character['rigGrade'];
   equippedProp: PropWeaponId;
   hasPropWarning: boolean;
   socketWarning: string | null;
@@ -42,7 +44,12 @@ interface ExportImportModalProps {
  * so Export/Import does not occupy a pipeline step.
  */
 export const ExportImportModal: React.FC<ExportImportModalProps> = (props) => {
+  const [allowFailOverride, setAllowFailOverride] = React.useState(false);
+
   if (!props.open) return null;
+
+  const isGradeFail = props.rigGrade === 'Fail';
+  const exportBlocked = !props.modelRigValid || (isGradeFail && !allowFailOverride);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-end">
@@ -60,6 +67,34 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = (props) => {
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {(!props.modelRigValid || isGradeFail) && (
+          <div className="px-4 py-2.5 border-b border-red-500/40 bg-red-500/10 space-y-1.5 text-xs text-red-200">
+            <div className="flex items-center gap-1.5 font-semibold text-red-300">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                {isGradeFail
+                  ? 'Rig đang ở Hạng Fail (Quality Doctor phát hiện lỗi nghiêm trọng).'
+                  : 'Nhân vật chưa có rig hợp lệ (trạng thái raw).'}
+              </span>
+            </div>
+            {isGradeFail ? (
+              <label className="flex items-start gap-2 text-[11px] text-red-100 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={allowFailOverride}
+                  onChange={(e) => setAllowFailOverride(e.target.checked)}
+                  className="mt-0.5 accent-red-500"
+                />
+                <span>Tôi hiểu rig đang Fail và vẫn muốn xuất</span>
+              </label>
+            ) : (
+              <p className="text-[11px] text-red-200/90">
+                Hoàn tất Auto-Rig ở Bước 1 trước khi xuất rig.
+              </p>
+            )}
+          </div>
+        )}
 
         {(props.onExportProjectV2 || props.onImportProjectV2) && (
           <div className="px-4 py-2.5 border-b border-slate-800 bg-[#151922] space-y-2">
@@ -99,6 +134,7 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = (props) => {
           <InspectorPanel
             activeTab="export"
             modelRigValid={props.modelRigValid}
+            exportBlocked={exportBlocked}
             equippedProp={props.equippedProp}
             hasPropWarning={props.hasPropWarning}
             socketWarning={props.socketWarning}

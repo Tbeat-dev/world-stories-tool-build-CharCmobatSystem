@@ -1,5 +1,7 @@
 import type { AnimSkill } from '../animation/skills/types';
 import type { BoneNamingMode, CombatInputType, VfxBinding, VfxPreset } from '../combat/types';
+import type { QualityGrade } from '../pipeline/types';
+import type { RigGroup } from '../rigging/RigGroups';
 
 export type Status = 'raw' | 'rigged' | 'ready';
 
@@ -19,7 +21,8 @@ export interface Character {
   name: string;
   modelRef: string;
   normalize: { scale: number; offset: [number, number, number] };
-  rig: { boneCount: number; boneMapHash: string; template: string } | null;
+  rig: { boneCount: number; boneMapHash: string; template: string; groups?: RigGroup[] } | null;
+  rigGrade?: QualityGrade;
   hitbox: { radius: number; halfSegment: number; center: [number, number, number] };
   sockets: Socket[];
   status: Status;

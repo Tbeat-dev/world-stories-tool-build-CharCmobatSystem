@@ -585,6 +585,18 @@ export function autoWeightSkinGroup(
   const headStiffness = Math.max(0, Math.min(0.98, templateOptions.headStiffness ?? 0.92));
   const headBoneIndex = skeleton.bones.findIndex((bone) => bone.name === 'head');
 
+  const hasCapeMeshInModel = meshesToConvert.some((m) => /cape|cloak|mantle/i.test(m.name));
+  const hasTailMeshInModel = meshesToConvert.some((m) => /tail/i.test(m.name));
+  const capeBoneIndices = new Set<number>();
+  const tailBoneIndices = new Set<number>();
+  const chestBoneIndex = skeleton.bones.findIndex((b) => /^chest$/i.test(b.name));
+  const neckBoneIndex = skeleton.bones.findIndex((b) => /^neck$/i.test(b.name));
+  const hipsBoneIndex = skeleton.bones.findIndex((b) => /^hips$/i.test(b.name));
+  skeleton.bones.forEach((b, bi) => {
+    if (/^cape/i.test(b.name)) capeBoneIndices.add(bi);
+    if (/^tail/i.test(b.name)) tailBoneIndices.add(bi);
+  });
+
   for (const mesh of meshesToConvert) {
     mesh.updateMatrixWorld(true);
     const sourcePosition = mesh.geometry.getAttribute('position');
@@ -602,8 +614,9 @@ export function autoWeightSkinGroup(
     const compactAccessory = !((mesh as THREE.SkinnedMesh).isSkinnedMesh) &&
       compactMesh && (sourcePosition?.count ?? 0) <= 2500 &&
       (meshCenterRoot.y - modelBottomY > modelHeightRoot * 0.52 || Math.abs(meshCenterRoot.x - modelCenterX) > modelHeightRoot * 0.16);
-    const extraBendableMesh = (/cape/.test(meshName) && skeleton.bones.some((bone) => bone.name.startsWith('cape_'))) ||
-      (/tail/.test(meshName) && skeleton.bones.some((bone) => bone.name.startsWith('tail_')));
+    const isCapeMesh = /cape|cloak|mantle/.test(meshName) && capeBoneIndices.size > 0;
+    const isTailMesh = /tail/.test(meshName) && tailBoneIndices.size > 0;
+    const extraBendableMesh = isCapeMesh || isTailMesh;
 
     if (!((mesh as THREE.SkinnedMesh).isSkinnedMesh) && !extraBendableMesh && (namedAccessory || compactAccessory)) {
       let hintedBone: THREE.Bone | undefined;
@@ -657,7 +670,24 @@ export function autoWeightSkinGroup(
       skeleton.bones.map((bone) => [bone.name, 0])
     );
 
-    // Distance-based smooth envelope weight solver (top 4 nearest bones)
+    const candidateIndices: number[] = [];
+    if (isCapeMesh) {
+      capeBoneIndices.forEach((bi) => candidateIndices.push(bi));
+      if (chestBoneIndex >= 0) candidateIndices.push(chestBoneIndex);
+      if (neckBoneIndex >= 0) candidateIndices.push(neckBoneIndex);
+    } else if (isTailMesh) {
+      tailBoneIndices.forEach((bi) => candidateIndices.push(bi));
+      if (hipsBoneIndex >= 0) candidateIndices.push(hipsBoneIndex);
+    } else {
+      for (let bi = 0; bi < bonePositions.length; bi++) {
+        if (bi === 0 && bonePositions.length > 1) continue;
+        if (hasCapeMeshInModel && capeBoneIndices.has(bi)) continue;
+        if (hasTailMeshInModel && tailBoneIndices.has(bi)) continue;
+        candidateIndices.push(bi);
+      }
+    }
+
+    // Distance-based smooth envelope weight solver (top 4 nearest candidate bones)
     for (let vi = 0; vi < posAttr.count; vi++) {
       vWorld.fromBufferAttribute(posAttr, vi);
 
@@ -665,9 +695,7 @@ export function autoWeightSkinGroup(
       const bestIdx = [0, 0, 0, 0];
       const bestDist = [Infinity, Infinity, Infinity, Infinity];
 
-      for (let bi = 0; bi < bonePositions.length; bi++) {
-        // Skip root bone at origin unless it's the only bone
-        if (bi === 0 && bonePositions.length > 1) continue;
+      for (const bi of candidateIndices) {
         const d = vWorld.distanceToSquared(bonePositions[bi]);
         if (d < bestDist[3]) {
           bestDist[3] = d;

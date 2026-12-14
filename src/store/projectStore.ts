@@ -29,6 +29,7 @@ import type {
   SocketUsageSummary,
   Transition,
 } from './projectTypes';
+import type { RigGroup } from '../rigging/RigGroups';
 import { computeBoneMapHash } from './projectValidation';
 
 export const PROJECT_STORAGE_KEY_PREFIX = 'bladeforge_project_v2_';
@@ -347,6 +348,7 @@ export function projectMovesToCombatMoves(
 export function createInitialProjectState(params?: {
   characterName?: string;
   boneNames?: string[];
+  rigGroups?: RigGroup[];
   socketDefs?: SocketDef[];
   threeClips?: THREE.AnimationClip[];
   equippedProp?: PropWeaponId;
@@ -367,7 +369,7 @@ export function createInitialProjectState(params?: {
     normalize: { scale: 1, offset: [0, 0, 0] },
     rig:
       boneNames.length > 0
-        ? { boneCount: boneNames.length, boneMapHash, template: 'humanoid' }
+        ? { boneCount: boneNames.length, boneMapHash, template: 'humanoid', groups: params?.rigGroups ?? [] }
         : null,
     hitbox: { radius: 0.35, halfSegment: 0.55, center: [0, 0.9, 0] },
     sockets,
@@ -557,7 +559,8 @@ export function applyRigChangeToProject(
   state: ProjectState,
   params: {
     characterName: string;
-    rig: { boneCount: number; boneMapHash: string; template: string };
+    rig: { boneCount: number; boneMapHash: string; template: string; groups?: RigGroup[] };
+    rigGrade?: Character['rigGrade'];
     sockets: Socket[];
     hitbox?: { radius: number; halfSegment: number; center: [number, number, number] };
     newClips?: AnimClip[];
@@ -589,19 +592,37 @@ export function applyRigChangeToProject(
     rigChanged ? { ...s, needsCheck: true } : s
   );
 
+  const resolvedGroups = params.rig.groups ?? state.character.rig?.groups ?? [];
+
   return {
     ...state,
     character: {
       ...state.character,
       name: params.characterName,
-      rig: params.rig,
+      rig: { ...params.rig, groups: structuredClone(resolvedGroups) },
+      rigGrade: params.rigGrade ?? state.character.rigGrade,
       hitbox: params.hitbox ?? state.character.hitbox,
       sockets: flaggedSockets,
-      status: 'rigged',
+      status: params.rigGrade === 'Fail' ? 'raw' : 'rigged',
       needsCheck: rigChanged,
     },
     clips: mergedClips,
     moves: flaggedMoves,
+  };
+}
+
+export function migrateProjectRigGroups(state: ProjectState): ProjectState {
+  if (!state.character.rig) return state;
+  if (Array.isArray(state.character.rig.groups)) return state;
+  return {
+    ...state,
+    character: {
+      ...state.character,
+      rig: {
+        ...state.character.rig,
+        groups: [],
+      },
+    },
   };
 }
 
@@ -674,7 +695,10 @@ export function validateAndImportProjectPackageV2(raw: unknown): {
     return { valid: false, errors, warnings };
   }
 
-  const pkg = obj as unknown as CombatProjectPackageV2;
+  const pkg = structuredClone(obj) as unknown as CombatProjectPackageV2;
+  if (pkg.character.rig && !Array.isArray(pkg.character.rig.groups)) {
+    pkg.character.rig.groups = [];
+  }
   const clipIds = new Set(pkg.clips.map((c) => c.id));
   const socketIds = new Set(pkg.character.sockets.map((s) => s.id));
   const paramIds = new Set(pkg.animator.params.map((p) => p.id));

@@ -1,6 +1,22 @@
 import * as THREE from 'three';
 import type { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import {
+  buildDefaultGroupsFromSkeleton,
+  DEFAULT_CAPE_PHYSICS,
+  DEFAULT_HAIR_PHYSICS,
+  DEFAULT_RIG_LIMITS,
+  DEFAULT_TAIL_PHYSICS,
+  DEFAULT_WING_PHYSICS,
+  removeBoneFromGroups,
+  renameBoneInGroups,
+  suggestExtraRigGroups,
+  validateRig,
+  type RigGroup,
+  type RigGroupKind,
+  type RigGroupLimits,
+  type RigGroupPhysics,
+} from './RigGroups';
 
 export type RigVisibilityGroup = 'head' | 'torso' | 'arms' | 'legs' | 'accessories';
 export interface RigEditorCallbacks {
@@ -21,6 +37,7 @@ interface RigSnapshot {
   bones: THREE.Bone[];
   boneInverses: THREE.Matrix4[];
   states: RigBoneState[];
+  groups: RigGroup[];
   nonBoneChildren: Array<{
     object: THREE.Object3D;
     parent: THREE.Object3D;
@@ -77,6 +94,7 @@ export class RigEditorController {
   private skeleton: THREE.Skeleton | null = null;
   private helper: THREE.SkeletonHelper | null = null;
   private clips: THREE.AnimationClip[] = [];
+  private groups: RigGroup[] = [];
   private selectedBoneName: string | null = null;
   private enabled = false;
   private mirrorEnabled = false;
@@ -108,7 +126,13 @@ export class RigEditorController {
     this.transform.addEventListener('objectChange', this.handleObjectChange);
   }
 
-  setRig(rootGroup: THREE.Group, skeleton: THREE.Skeleton, helper: THREE.SkeletonHelper, clips: THREE.AnimationClip[]) {
+  setRig(
+    rootGroup: THREE.Group,
+    skeleton: THREE.Skeleton,
+    helper: THREE.SkeletonHelper,
+    clips: THREE.AnimationClip[],
+    initialGroups?: RigGroup[]
+  ) {
     if (this.rootGroup === rootGroup && this.skeleton === skeleton) {
       const wasEnabled = this.enabled;
       const keepXray = this.xrayEnabled;
@@ -116,6 +140,9 @@ export class RigEditorController {
       this.restoreVisibility(false);
       this.helper = helper;
       this.clips = clips;
+      if (initialGroups !== undefined) {
+        this.groups = structuredClone(initialGroups);
+      }
       if (wasEnabled) {
         helper.visible = true;
         this.helperDepthTest = this.getHelperDepthTest();
@@ -132,6 +159,10 @@ export class RigEditorController {
     this.skeleton = skeleton;
     this.helper = helper;
     this.clips = clips;
+    this.groups =
+      initialGroups !== undefined
+        ? structuredClone(initialGroups)
+        : buildDefaultGroupsFromSkeleton(skeleton);
     this.baseline.clear();
     this.undoStack.length = 0;
     this.redoStack.length = 0;
@@ -290,6 +321,163 @@ export class RigEditorController {
     });
   }
 
+  getGroups(): RigGroup[] {
+    return structuredClone(this.groups);
+  }
+
+  getSkeleton(): THREE.Skeleton | null {
+    return this.skeleton;
+  }
+
+  validateCurrentRig(candidateGroups: readonly RigGroup[] = this.groups) {
+    if (!this.skeleton) return { valid: false, errors: ['Chưa có skeleton.'] };
+    return validateRig(this.skeleton.bones, candidateGroups);
+  }
+
+  setGroups(nextGroups: RigGroup[]): RigGroup[] {
+    if (!this.skeleton) throw new Error('Chưa có skeleton.');
+    const cloned = structuredClone(nextGroups);
+    const check = validateRig(this.skeleton.bones, cloned);
+    if (!check.valid) throw new Error(check.errors.join(' '));
+    this.recordUndo();
+    this.groups = cloned;
+    this.structureChanged(false);
+    return this.getGroups();
+  }
+
+  createGroup(input: Omit<RigGroup, 'id'> & { id?: string }): RigGroup {
+    if (!this.skeleton) throw new Error('Chưa có skeleton.');
+    const id = input.id?.trim() || `grp_${Date.now().toString(36)}_${this.groups.length + 1}`;
+    const candidate: RigGroup = {
+      ...structuredClone(input),
+      id,
+      name: input.name.trim(),
+      aliases: [...new Set((input.aliases ?? []).map((a) => a.trim()).filter(Boolean))],
+    };
+    const nextGroups = [...this.groups, candidate];
+    const check = validateRig(this.skeleton.bones, nextGroups);
+    if (!check.valid) throw new Error(check.errors.join(' '));
+    this.recordUndo();
+    this.groups = nextGroups;
+    this.structureChanged(false);
+    return structuredClone(candidate);
+  }
+
+  createGroupFromChain(
+    rootBoneName: string,
+    overrides?: {
+      name?: string;
+      aliases?: string[];
+      kind?: RigGroupKind;
+      physics?: RigGroupPhysics;
+      limits?: RigGroupLimits;
+    }
+  ): RigGroup {
+    if (!this.skeleton) throw new Error('Chưa có skeleton.');
+    const rootBone = this.findBone(rootBoneName);
+    if (!rootBone) throw new Error(`Không tìm thấy bone "${rootBoneName}".`);
+    const parentBone = rootBone.parent as THREE.Bone | null;
+    if (!parentBone || !parentBone.isBone) {
+      throw new Error(`Bone "${rootBoneName}" cần có bone cha làm neo.`);
+    }
+
+    const chain: string[] = [rootBone.name];
+    let curr: THREE.Bone | undefined = rootBone;
+    while (curr) {
+      const child: THREE.Bone | undefined = curr.children.find(
+        (c): c is THREE.Bone => (c as THREE.Bone).isBone
+      );
+      if (!child) break;
+      chain.push(child.name);
+      curr = child;
+      if (chain.length > 64) break;
+    }
+
+    const lower = rootBone.name.toLowerCase();
+    const defaultPhysics = /cape|cloak|mantle/.test(lower)
+      ? DEFAULT_CAPE_PHYSICS
+      : /hair|ponytail|braid/.test(lower)
+        ? DEFAULT_HAIR_PHYSICS
+        : /wing/.test(lower)
+          ? DEFAULT_WING_PHYSICS
+          : DEFAULT_TAIL_PHYSICS;
+    const defaultName =
+      overrides?.name?.trim() ||
+      (/cape|cloak/.test(lower)
+        ? 'Áo choàng'
+        : /hair|ponytail/.test(lower)
+          ? 'Tóc'
+          : /wing/.test(lower)
+            ? 'Cánh'
+            : /tail/.test(lower)
+              ? 'Đuôi'
+              : rootBone.name.replace(/[_\-.]*0?\d+$/, '') || rootBone.name);
+    let uniqueName = defaultName;
+    let suffix = 2;
+    while (this.groups.some((g) => g.name.toLowerCase() === uniqueName.toLowerCase())) {
+      uniqueName = `${defaultName} ${suffix++}`;
+    }
+    const side = /(_l\b|\.l\b|left)/i.test(lower)
+      ? 'left'
+      : /(_r\b|\.r\b|right)/i.test(lower)
+        ? 'right'
+        : 'center';
+
+    return this.createGroup({
+      name: uniqueName,
+      aliases: overrides?.aliases ?? [uniqueName.toLowerCase(), rootBone.name.toLowerCase()],
+      kind: overrides?.kind ?? 'chain',
+      side,
+      boneIds: chain,
+      anchorBoneId: parentBone.name,
+      physics: overrides?.physics ?? { ...defaultPhysics },
+      limits: overrides?.limits ?? { ...DEFAULT_RIG_LIMITS },
+    });
+  }
+
+  updateGroup(groupId: string, patch: Partial<Omit<RigGroup, 'id'>>): RigGroup {
+    if (!this.skeleton) throw new Error('Chưa có skeleton.');
+    const idx = this.groups.findIndex((g) => g.id === groupId);
+    if (idx < 0) throw new Error(`Không tìm thấy nhóm "${groupId}".`);
+    const updated: RigGroup = {
+      ...structuredClone(this.groups[idx]),
+      ...structuredClone(patch),
+      id: groupId,
+    };
+    const nextGroups = this.groups.map((g, i) => (i === idx ? updated : g));
+    const check = validateRig(this.skeleton.bones, nextGroups);
+    if (!check.valid) throw new Error(check.errors.join(' '));
+    this.recordUndo();
+    this.groups = nextGroups;
+    this.structureChanged(false);
+    return structuredClone(updated);
+  }
+
+  deleteGroup(groupId: string) {
+    if (!this.groups.some((g) => g.id === groupId)) return;
+    this.recordUndo();
+    this.groups = this.groups.filter((g) => g.id !== groupId);
+    this.structureChanged(false);
+  }
+
+  suggestGroups(): RigGroup[] {
+    if (!this.skeleton) return [];
+    return suggestExtraRigGroups(this.skeleton, this.groups);
+  }
+
+  applySuggestedGroups(): RigGroup[] {
+    if (!this.skeleton) return [];
+    const suggestions = suggestExtraRigGroups(this.skeleton, this.groups);
+    if (suggestions.length === 0) return [];
+    const nextGroups = [...this.groups, ...suggestions];
+    const check = validateRig(this.skeleton.bones, nextGroups);
+    if (!check.valid) throw new Error(check.errors.join(' '));
+    this.recordUndo();
+    this.groups = nextGroups;
+    this.structureChanged(false);
+    return structuredClone(suggestions);
+  }
+
   renameBone(name: string, nextName: string) {
     const bone = this.findBone(name);
     const trimmed = nextName.trim();
@@ -300,6 +488,15 @@ export class RigEditorController {
     this.recordUndo();
     const oldName = bone.name;
     bone.name = trimmed;
+    this.groups = renameBoneInGroups(this.groups, oldName, trimmed);
+    if (this.skeleton) {
+      const check = validateRig(this.skeleton.bones, this.groups);
+      if (!check.valid) {
+        const snapshot = this.undoStack.pop();
+        if (snapshot) this.restoreSnapshot(snapshot);
+        throw new Error(check.errors.join(' '));
+      }
+    }
     for (const clip of this.clips) {
       for (const track of clip.tracks) {
         if (track.name === `${oldName}.position` || track.name.startsWith(`${oldName}.`)) {
@@ -324,6 +521,7 @@ export class RigEditorController {
     bone.name = trimmed;
     bone.position.set(0, -this.modelHeight() * 0.04, 0);
     parent.add(bone);
+    bone.updateMatrix();
     this.skeleton.bones.push(bone);
     this.rootGroup?.updateMatrixWorld(true);
     this.skeleton.boneInverses.push(bone.matrixWorld.clone().invert());
@@ -334,38 +532,91 @@ export class RigEditorController {
     return bone.name;
   }
 
-  deleteBone(name: string) {
+  dissolveBone(name: string) {
+    this.deleteBone(name, { dissolve: true });
+  }
+
+  deleteBone(name: string, options?: { dissolve?: boolean }) {
     if (!this.skeleton) throw new Error('Chưa có skeleton.');
     const bone = this.findBone(name);
     if (!bone) throw new Error('Không tìm thấy bone.');
     if (STANDARD_BONES.has(bone.name)) throw new Error('Không thể xóa bone chuẩn đang được clip/skill dùng.');
-    if (bone.children.some((child) => (child as THREE.Bone).isBone)) throw new Error('Hãy xóa hoặc chuyển bone con trước.');
-    if (!bone.parent) throw new Error('Không thể xóa bone gốc.');
+    const boneChildren = bone.children.filter((child): child is THREE.Bone => (child as THREE.Bone).isBone);
+    if (boneChildren.length > 0 && !options?.dissolve) {
+      throw new Error('Hãy xóa hoặc chuyển bone con trước.');
+    }
+    if (!bone.parent || !(bone.parent as THREE.Bone).isBone) throw new Error('Không thể xóa bone gốc.');
     const index = this.skeleton.bones.indexOf(bone);
-    const parentIndex = this.skeleton.bones.indexOf(bone.parent as THREE.Bone);
+    const parentBone = bone.parent as THREE.Bone;
+    const parentIndex = this.skeleton.bones.indexOf(parentBone);
     if (index < 0 || parentIndex < 0) throw new Error('Bone không thuộc skeleton hiện tại.');
+
     this.recordUndo(true);
     const mappedParentIndex = parentIndex > index ? parentIndex - 1 : parentIndex;
     this.rootGroup?.updateMatrixWorld(true);
-    const parent = bone.parent;
+    parentBone.updateMatrixWorld(true);
+    const parentInv = parentBone.matrixWorld.clone().invert();
+
     for (const child of [...bone.children]) {
-      if ((child as THREE.Bone).isBone) continue;
-      parent.attach(child);
+      if ((child as THREE.Bone).isBone) {
+        const childWorld = child.matrixWorld.clone();
+        bone.remove(child);
+        parentBone.add(child);
+        parentInv.clone().multiply(childWorld).decompose(child.position, child.quaternion, child.scale);
+        child.updateMatrix();
+        child.updateMatrixWorld(true);
+      } else {
+        parentBone.attach(child);
+      }
     }
+
     this.rootGroup?.traverse((obj) => {
       if (!(obj as THREE.SkinnedMesh).isSkinnedMesh) return;
-      const attributes = (obj as THREE.SkinnedMesh).geometry.getAttribute('skinIndex');
-      if (!attributes) return;
-      const array = attributes.array as Uint8Array | Uint16Array | Uint32Array;
-      for (let i = 0; i < array.length; i++) {
-        if (array[i] === index) array[i] = mappedParentIndex;
-        else if (array[i] > index) array[i]--;
+      const idxAttr = (obj as THREE.SkinnedMesh).geometry.getAttribute('skinIndex');
+      const wAttr = (obj as THREE.SkinnedMesh).geometry.getAttribute('skinWeight');
+      if (!idxAttr) return;
+      const idxArr = idxAttr.array as Uint8Array | Uint16Array | Uint32Array;
+      const wArr = wAttr ? (wAttr.array as Float32Array) : null;
+      const slots = idxAttr.itemSize;
+      const vertCount = idxAttr.count;
+      for (let vi = 0; vi < vertCount; vi++) {
+        const base = vi * slots;
+        const merged = new Map<number, number>();
+        for (let s = 0; s < slots; s++) {
+          const oldBi = idxArr[base + s];
+          const w = wArr ? wArr[base + s] : (s === 0 ? 1 : 0);
+          if (w <= 0) continue;
+          const nextBi = oldBi === index ? mappedParentIndex : oldBi > index ? oldBi - 1 : oldBi;
+          merged.set(nextBi, (merged.get(nextBi) ?? 0) + w);
+        }
+        const entries = [...merged.entries()].sort((a, b) => b[1] - a[1]).slice(0, slots);
+        let sum = entries.reduce((acc, e) => acc + e[1], 0);
+        if (sum <= 0) {
+          entries.length = 0;
+          entries.push([mappedParentIndex, 1]);
+          sum = 1;
+        }
+        for (let s = 0; s < slots; s++) {
+          const e = entries[s];
+          idxArr[base + s] = e ? e[0] : mappedParentIndex;
+          if (wArr) wArr[base + s] = e ? e[1] / sum : 0;
+        }
       }
-      attributes.needsUpdate = true;
+      idxAttr.needsUpdate = true;
+      if (wAttr) wAttr.needsUpdate = true;
     });
+
     this.skeleton.bones.splice(index, 1);
     this.skeleton.boneInverses.splice(index, 1);
     bone.removeFromParent();
+    this.groups = removeBoneFromGroups(this.groups, name, parentBone.name);
+    const groupCheck = validateRig(this.skeleton.bones, this.groups);
+    if (!groupCheck.valid) {
+      const snap = this.undoStack.pop();
+      if (snap) this.restoreSnapshot(snap);
+      throw new Error(groupCheck.errors.join(' '));
+    }
+
     for (const clip of this.clips) clip.tracks = clip.tracks.filter((track) => !track.name.startsWith(`${name}.`));
     this.baseline.delete(name);
     this.selectedBoneName = null;
@@ -392,6 +643,8 @@ export class RigEditorController {
     nextParent.updateMatrixWorld(true);
     nextParent.matrixWorld.clone().invert().multiply(world).decompose(bone.position, bone.quaternion, bone.scale);
     bone.updateMatrix();
+    this.rootGroup?.updateMatrixWorld(true);
+    this.syncBoneInverses(bone.name);
     this.structureChanged();
   }
 
@@ -415,7 +668,34 @@ export class RigEditorController {
     if (!parent) throw new Error('Bone không có parent.');
     bone.position.copy(parent.worldToLocal(closestCenter.clone()));
     bone.updateMatrix();
+    this.syncBoneInverses(bone.name);
     this.structureChanged(false);
+  }
+
+  syncBoneInverses(rootBoneName?: string) {
+    if (!this.skeleton) return;
+    this.rootGroup?.updateMatrixWorld(true);
+    if (rootBoneName) {
+      const rootBone = this.findBone(rootBoneName);
+      if (!rootBone) return;
+      const indices = this.collectSubtreeIndices(rootBone);
+      for (const idx of indices) {
+        const bone = this.skeleton.bones[idx];
+        if (bone && this.skeleton.boneInverses[idx]) {
+          bone.updateMatrixWorld(true);
+          this.skeleton.boneInverses[idx].copy(bone.matrixWorld).invert();
+        }
+      }
+    } else {
+      for (let idx = 0; idx < this.skeleton.bones.length; idx++) {
+        const bone = this.skeleton.bones[idx];
+        if (bone && this.skeleton.boneInverses[idx]) {
+          bone.updateMatrixWorld(true);
+          this.skeleton.boneInverses[idx].copy(bone.matrixWorld).invert();
+        }
+      }
+    }
+    this.skeleton.init();
   }
 
   resetBone(name: string) {
@@ -424,6 +704,7 @@ export class RigEditorController {
     if (!baseline || !bone) throw new Error('Không có trạng thái template để khôi phục bone này.');
     this.recordUndo();
     this.restoreBoneState(baseline);
+    this.syncBoneInverses(name);
     this.structureChanged();
   }
 
@@ -452,60 +733,193 @@ export class RigEditorController {
     this.structureChanged();
   }
 
+  private inferAccessoryFamily(name: string): 'cape' | 'tail' | 'hair' | 'wing' | null {
+    const lower = name.toLowerCase();
+    if (/cape|cloak|mantle/.test(lower)) return 'cape';
+    if (/tail/.test(lower)) return 'tail';
+    if (/hair|ponytail|braid|twintail/.test(lower)) return 'hair';
+    if (/wing/.test(lower)) return 'wing';
+    return null;
+  }
+
+  private meshMatchesAccessoryFamily(meshName: string, family: 'cape' | 'tail' | 'hair' | 'wing' | null): boolean {
+    if (!family) return false;
+    const lower = meshName.toLowerCase();
+    if (family === 'cape') return /cape|cloak|mantle/.test(lower);
+    if (family === 'tail') return /tail/.test(lower);
+    if (family === 'hair') return /hair|ponytail|braid|twintail/.test(lower);
+    return /wing/.test(lower);
+  }
+
+  private collectSubtreeIndices(rootBone: THREE.Bone): Set<number> {
+    const out = new Set<number>();
+    if (!this.skeleton) return out;
+    const stack: THREE.Bone[] = [rootBone];
+    while (stack.length > 0) {
+      const curr = stack.pop()!;
+      const idx = this.skeleton.bones.indexOf(curr);
+      if (idx >= 0 && !out.has(idx)) {
+        out.add(idx);
+        for (const child of curr.children) {
+          if ((child as THREE.Bone).isBone) stack.push(child as THREE.Bone);
+        }
+      }
+    }
+    return out;
+  }
+
   reskinBoneRegion(name: string) {
     if (!this.skeleton || !this.rootGroup) throw new Error('Chưa có skeleton để gán skin.');
     const selectedIndex = this.skeleton.bones.findIndex((bone) => bone.name === name);
     if (selectedIndex < 0) throw new Error('Không tìm thấy bone.');
-    const affected = new Set<number>([selectedIndex]);
     const selected = this.skeleton.bones[selectedIndex];
-    if ((selected.parent as THREE.Bone | null)?.isBone) {
-      const parentIndex = this.skeleton.bones.indexOf(selected.parent as THREE.Bone);
-      if (parentIndex >= 0) affected.add(parentIndex);
-    }
-    for (const child of selected.children) {
-      const childIndex = this.skeleton.bones.indexOf(child as THREE.Bone);
-      if (childIndex >= 0) affected.add(childIndex);
-    }
+    const affected = this.collectSubtreeIndices(selected);
+    const parentIndex = (selected.parent as THREE.Bone | null)?.isBone
+      ? this.skeleton.bones.indexOf(selected.parent as THREE.Bone)
+      : -1;
+    const rigidOwnerCandidates = new Set<number>(affected);
+    if (parentIndex >= 0) rigidOwnerCandidates.add(parentIndex);
+
+    const family = this.inferAccessoryFamily(selected.name);
+    let hasDedicatedFamilyMesh = false;
+    this.rootGroup.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh && !obj.userData?.is_combat_gizmo) {
+        if (this.meshMatchesAccessoryFamily(obj.name || '', family)) {
+          hasDedicatedFamilyMesh = true;
+        }
+      }
+    });
+
     this.rootGroup.updateMatrixWorld(true);
     const rootInverse = this.rootGroup.matrixWorld.clone().invert();
     const positions = this.skeleton.bones.map((bone) => bone.getWorldPosition(new THREE.Vector3()).applyMatrix4(rootInverse));
-    const meshPlans: Array<{ mesh: THREE.SkinnedMesh; vertices: number[] }> = [];
+    const meshPlans: Array<{ mesh: THREE.SkinnedMesh; vertices: number[]; isFamilyMesh: boolean }> = [];
+    const rigidToSkin: Array<{ rigidMesh: THREE.Mesh }> = [];
+    const probeVertex = new THREE.Vector3();
+
     this.rootGroup.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh && !(obj as THREE.SkinnedMesh).isSkinnedMesh && obj.userData.autoRigRigidBone) {
+        const ownerIdx = this.skeleton!.bones.findIndex((b) => b.name === obj.userData.autoRigRigidBone);
+        const matchesFamily = this.meshMatchesAccessoryFamily(obj.name || '', family);
+        if (matchesFamily && (ownerIdx < 0 || rigidOwnerCandidates.has(ownerIdx))) {
+          rigidToSkin.push({ rigidMesh: obj as THREE.Mesh });
+        }
+        return;
+      }
       if (!(obj as THREE.SkinnedMesh).isSkinnedMesh || obj.userData.autoRigRigidBone) return;
       const mesh = obj as THREE.SkinnedMesh;
       const indices = mesh.geometry.getAttribute('skinIndex');
       const weights = mesh.geometry.getAttribute('skinWeight');
       const position = mesh.geometry.getAttribute('position');
       if (!indices || !weights || !position) return;
+
+      const isFamilyMesh = this.meshMatchesAccessoryFamily(mesh.name || '', family);
+      const allowProximityCapture = !hasDedicatedFamilyMesh || isFamilyMesh;
+      const meshToRoot = rootInverse.clone().multiply(mesh.matrixWorld);
       const vertices: number[] = [];
+
       for (let vertex = 0; vertex < position.count; vertex++) {
+        let matched = false;
         for (let slot = 0; slot < indices.itemSize; slot++) {
           if (affected.has(indices.getComponent(vertex, slot)) && weights.getComponent(vertex, slot) > 0) {
-            vertices.push(vertex);
+            matched = true;
             break;
           }
         }
+        if (!matched && allowProximityCapture) {
+          probeVertex.fromBufferAttribute(position, vertex).applyMatrix4(meshToRoot);
+          let nearestBone = -1;
+          let nearestDistSq = Infinity;
+          for (let bi = 0; bi < positions.length; bi++) {
+            if (bi === 0 && positions.length > 1) continue;
+            const dSq = probeVertex.distanceToSquared(positions[bi]);
+            if (dSq < nearestDistSq) {
+              nearestDistSq = dSq;
+              nearestBone = bi;
+            }
+          }
+          if (affected.has(nearestBone) || isFamilyMesh) matched = true;
+        }
+        if (matched) vertices.push(vertex);
       }
-      if (vertices.length) meshPlans.push({ mesh, vertices });
+      if (vertices.length) meshPlans.push({ mesh, vertices, isFamilyMesh });
     });
-    const changedVertices = meshPlans.reduce((sum, plan) => sum + plan.vertices.length, 0);
+
+    const rigidVertices = rigidToSkin.reduce(
+      (sum, entry) => sum + (entry.rigidMesh.geometry.getAttribute('position')?.count ?? 0),
+      0
+    );
+    const changedVertices = meshPlans.reduce((sum, plan) => sum + plan.vertices.length, 0) + rigidVertices;
     if (!changedVertices) return 0;
+
     this.recordUndo(true);
+    for (const { rigidMesh } of rigidToSkin) {
+      const geo = rigidMesh.geometry.clone();
+      rigidMesh.updateMatrixWorld(true);
+      const relMatrix = rootInverse.clone().multiply(rigidMesh.matrixWorld);
+      geo.applyMatrix4(relMatrix);
+      const posAttr = geo.getAttribute('position');
+      if (!posAttr || posAttr.count === 0) continue;
+      geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(new Uint16Array(posAttr.count * 4), 4));
+      geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(new Float32Array(posAttr.count * 4), 4));
+      const skinned = new THREE.SkinnedMesh(geo, rigidMesh.material);
+      skinned.name = rigidMesh.name || 'SkinnedExtraMesh';
+      skinned.castShadow = rigidMesh.castShadow;
+      skinned.receiveShadow = rigidMesh.receiveShadow;
+      rigidMesh.removeFromParent();
+      rigidMesh.geometry.dispose();
+      this.rootGroup.add(skinned);
+      skinned.updateMatrixWorld(true);
+      skinned.bind(this.skeleton, skinned.matrixWorld.clone());
+      meshPlans.push({
+        mesh: skinned,
+        vertices: Array.from({ length: posAttr.count }, (_, vi) => vi),
+        isFamilyMesh: true,
+      });
+    }
+
+    for (const idx of affected) {
+      const bone = this.skeleton.bones[idx];
+      if (bone && this.skeleton.boneInverses[idx]) {
+        bone.updateMatrixWorld(true);
+        this.skeleton.boneInverses[idx].copy(bone.matrixWorld).invert();
+      }
+    }
+    this.skeleton.init();
+
+    // Candidate bone indices for weighting: if skinning a dedicated accessory family (e.g. cape/tail/hair/wing),
+    // restrict influences ONLY to bones of that family (+ its anchor bone if < 4 family bones) so arm/leg weights never leak.
+    const familyBoneIndices = new Set<number>(affected);
+    if (family) {
+      this.skeleton.bones.forEach((b, bi) => {
+        if (this.inferAccessoryFamily(b.name) === family) {
+          familyBoneIndices.add(bi);
+        }
+      });
+      if (familyBoneIndices.size < 4 && parentIndex > 0) {
+        familyBoneIndices.add(parentIndex);
+      }
+    }
+
     const vertex = new THREE.Vector3();
-    for (const { mesh, vertices } of meshPlans) {
+    for (const { mesh, vertices, isFamilyMesh } of meshPlans) {
       if (mesh.geometry.userData.rigSharedGeometry) mesh.geometry = mesh.geometry.clone();
       const geometry = mesh.geometry;
       const position = geometry.getAttribute('position');
       const indices = geometry.getAttribute('skinIndex');
       const weights = geometry.getAttribute('skinWeight');
       const meshToRoot = rootInverse.clone().multiply(mesh.matrixWorld);
+
+      const candidateBones = (family && (isFamilyMesh || hasDedicatedFamilyMesh))
+        ? [...familyBoneIndices]
+        : positions.map((_, bi) => bi).filter((bi) => bi !== 0 || positions.length === 1);
+
       for (const vertexIndex of vertices) {
         vertex.fromBufferAttribute(position, vertexIndex).applyMatrix4(meshToRoot);
-        const nearest = positions
-          .map((bonePosition, boneIndex) => ({ boneIndex, distance: vertex.distanceToSquared(bonePosition) }))
-          .filter(({ boneIndex }) => boneIndex !== 0)
+        const nearest = candidateBones
+          .map((boneIndex) => ({ boneIndex, distance: vertex.distanceToSquared(positions[boneIndex]) }))
           .sort((a, b) => a.distance - b.distance)
-          .slice(0, Math.min(4, positions.length));
+          .slice(0, Math.min(4, candidateBones.length));
         const rawWeights = nearest.map(({ distance }) => 1 / Math.pow(Math.sqrt(distance) + 0.04, 3));
         const total = rawWeights.reduce((sum, weight) => sum + weight, 0) || 1;
         for (let slot = 0; slot < indices.itemSize; slot++) {
@@ -575,7 +989,16 @@ export class RigEditorController {
 
   private readonly handleTransformEnd = () => {
     this.childWorldAtDragStart.clear();
-    if (this.enabled) this.callbacks.onStructureChanged();
+    if (this.enabled) {
+      if (this.selectedBoneName) {
+        this.syncBoneInverses(this.selectedBoneName);
+        if (this.mirrorEnabled) {
+          const partner = MIRROR_BONE_NAMES[this.selectedBoneName];
+          if (partner) this.syncBoneInverses(partner);
+        }
+      }
+      this.callbacks.onStructureChanged();
+    }
   };
 
   private readonly handleObjectChange = () => {
@@ -690,6 +1113,7 @@ export class RigEditorController {
       bones: [...this.skeleton.bones],
       boneInverses: this.skeleton.boneInverses.map((matrix) => matrix.clone()),
       states: this.skeleton.bones.map((bone) => this.captureBoneState(bone)),
+      groups: structuredClone(this.groups),
       nonBoneChildren,
       selectedBoneName: this.selectedBoneName,
       skinAttributes,
@@ -731,6 +1155,7 @@ export class RigEditorController {
     }
     this.skeleton.bones.splice(0, this.skeleton.bones.length, ...snapshot.bones);
     this.skeleton.boneInverses.splice(0, this.skeleton.boneInverses.length, ...snapshot.boneInverses.map((matrix) => matrix.clone()));
+    this.groups = structuredClone(snapshot.groups);
     for (const entry of snapshot.skinAttributes ?? []) {
       const index = entry.geometry.getAttribute('skinIndex');
       const weight = entry.geometry.getAttribute('skinWeight');

@@ -273,6 +273,15 @@ export function validateProjectAll(state: ProjectState): ValidationIssueItem[] {
       targetStep: 'character',
       targetEntityId: character.id,
     });
+  } else if (character.rigGrade === 'Fail') {
+    issues.push({
+      id: 'char_rig_grade_fail',
+      severity: 'error',
+      code: 'CHARACTER_RIG_FAIL',
+      message: 'Rig bị Bác sĩ đánh giá Fail. Hãy bấm "Sửa tự động" hoặc "Chỉnh thủ công" để đạt hạng C trở lên.',
+      targetStep: 'character',
+      targetEntityId: character.id,
+    });
   }
   if (character.needsCheck) {
     issues.push({
@@ -398,10 +407,12 @@ export function getStepGates(state: ProjectState): Record<PipelineStepId, StepGa
   const hasErrors = (step: PipelineStepId) => issuesByStep(step).some((i) => i.severity === 'error');
   const hasWarnings = (step: PipelineStepId) => issuesByStep(step).some((i) => i.severity === 'warning');
 
+  const isRigGradeBlocking = character.rigGrade === 'Fail';
   const isRigged =
     (character.status === 'rigged' || character.status === 'ready') &&
     character.rig !== null &&
-    character.rig.boneCount > 0;
+    character.rig.boneCount > 0 &&
+    !isRigGradeBlocking;
 
   const charClips = clips.filter((c) => c.characterId === character.id);
   const hasClip = charClips.length >= 1;
@@ -416,14 +427,26 @@ export function getStepGates(state: ProjectState): Record<PipelineStepId, StepGa
     stepId: 'character',
     unlocked: true,
     reason: null,
-    badge: !isRigged ? 'in_progress' : hasErrors('character') ? 'error' : hasWarnings('character') ? 'in_progress' : 'valid',
+    badge: isRigGradeBlocking
+      ? 'error'
+      : !isRigged
+        ? 'in_progress'
+        : hasErrors('character')
+          ? 'error'
+          : hasWarnings('character')
+            ? 'in_progress'
+            : 'valid',
   };
+
+  const lockReasonNoRig = isRigGradeBlocking
+    ? 'Chưa có rig hợp lệ (Hạng Fail — cần đạt C trở lên).'
+    : 'Chưa có rig hợp lệ. Cần hoàn tất dựng nhân vật ở bước 1.';
 
   const step2Unlocked = isRigged;
   const step2: StepGateResult = {
     stepId: 'animation',
     unlocked: step2Unlocked,
-    reason: step2Unlocked ? null : 'Cần rig trước khi tạo animation.',
+    reason: step2Unlocked ? null : lockReasonNoRig,
     badge: !step2Unlocked
       ? 'locked'
       : !hasClip
@@ -440,7 +463,7 @@ export function getStepGates(state: ProjectState): Record<PipelineStepId, StepGa
     reason: step3Unlocked
       ? null
       : !step2Unlocked
-        ? 'Cần rig nhân vật trước.'
+        ? lockReasonNoRig
         : 'Cần ít nhất 1 clip của nhân vật này để mở Animator.',
     badge: !step3Unlocked
       ? 'locked'
@@ -457,7 +480,9 @@ export function getStepGates(state: ProjectState): Record<PipelineStepId, StepGa
     unlocked: step4Unlocked,
     reason: step4Unlocked
       ? null
-      : 'Nhân vật cần có rig và ít nhất 1 socket.',
+      : isRigGradeBlocking
+        ? lockReasonNoRig
+        : 'Nhân vật cần có rig hợp lệ và ít nhất 1 socket.',
     badge: !step4Unlocked
       ? 'locked'
       : moves.length === 0 && items.length === 0
@@ -474,7 +499,7 @@ export function getStepGates(state: ProjectState): Record<PipelineStepId, StepGa
     reason: step5Unlocked
       ? null
       : !isRigged
-        ? 'Nhân vật chưa có rig.'
+        ? lockReasonNoRig
         : !isAnimatorOk
           ? 'Animator chưa hợp lệ (cần Default State và không có State mồ côi/thiếu clip).'
           : 'Cần ít nhất 1 Move để chạy Gameplay.',

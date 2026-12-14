@@ -50,11 +50,10 @@ export function setBoneRotKey(
   q: [number, number, number, number]
 ): AuthoredClip {
   const f = Math.max(0, Math.min(clip.lengthFrames, Math.round(frame)));
-  const next = structuredClone(clip);
-  if (!next.bones[boneName]) {
-    next.bones[boneName] = { rot: [] };
-  }
-  const list = next.bones[boneName].rot;
+  const prevChannel = clip.bones[boneName];
+  const list = prevChannel
+    ? prevChannel.rot.map((k) => ({ frame: k.frame, q: [...k.q] as [number, number, number, number] }))
+    : [];
   const idx = list.findIndex((k) => k.frame === f);
   const rounded: [number, number, number, number] = [
     Number(q[0].toFixed(5)),
@@ -67,7 +66,16 @@ export function setBoneRotKey(
     list.push({ frame: f, q: rounded });
     list.sort((a, b) => a.frame - b.frame);
   }
-  return next;
+  return {
+    ...clip,
+    bones: {
+      ...clip.bones,
+      [boneName]: {
+        ...(prevChannel ?? { rot: list }),
+        rot: list,
+      },
+    },
+  };
 }
 
 export function setBonePosKey(

@@ -30,6 +30,7 @@ import {
 } from '../rigging/AutoRigWorkflow';
 import type { RigExtras, RigTemplateId } from '../rigging/RigTemplates';
 import { RigEditorController, type RigVisibilityGroup } from '../rigging/RigEditorController';
+import type { RigGroup, RigGroupKind, RigGroupLimits, RigGroupPhysics } from '../rigging/RigGroups';
 import { PoseController } from '../animator/PoseController';
 import {
   describeClipTrackCompatibility,
@@ -39,6 +40,45 @@ import {
 } from '../rigging/BoneNameUtils';
 import { fitImportedModelCapsule } from '../rigging/ImportedModelCapsule';
 import { hasValidRig, inspectAnimationRig } from '../rigging/RigValidation';
+import { runS0SanitizeFromBuffer, sanitizeObject3D } from '../pipeline/s0Sanitize';
+import { runS1Normalize } from '../pipeline/s1Normalize';
+import { runS2Analyze } from '../pipeline/s2Analyze';
+import { runS3Capsule } from '../pipeline/s3Capsule';
+import { runS4Landmarks, type LandmarkOverrides } from '../pipeline/s4Landmarks';
+import { buildThreeSkeletonFromFit, runS5SkeletonFit } from '../pipeline/s5SkeletonFit';
+import {
+  applyWeightDelta,
+  applyWeightPaintStrokeMath,
+  computeWeightHeatmapColors,
+} from '../pipeline/s6Math';
+import { evaluateQualityDoctorMath } from '../pipeline/s7Math';
+import {
+  buildPipelineProofClips,
+  buildSkinnedGroupFromPipeline,
+  exportPipelineCharacterPackage,
+  importPipelineCharacterPackage,
+} from '../pipeline/s8Package';
+import { pipelineWorker } from '../pipeline/PipelineWorkerClient';
+import type {
+  BodyAnalysis,
+  CapsuleFit,
+  CapsuleOverrides,
+  CharacterProfile,
+  CleanMesh,
+  DeformationPoseId,
+  LandmarkName,
+  Landmarks,
+  NormalizedMesh,
+  NormalizeOptions,
+  QualityReport,
+  SkeletonFit,
+  SkinOptions,
+  SkinResult,
+  StageResult,
+  WeightPaintDelta,
+  WeightPaintTool,
+  WorkerProgressCallback,
+} from '../pipeline/types';
 
 export interface PlaybackSnapshot {
   clipName: string;
@@ -56,6 +96,14 @@ export interface StudioEngineCallbacks {
   onPoseBoneTransformed?: (boneName: string, bakedBones?: string[]) => void;
   onRigBoneSelected?: (boneName: string | null) => void;
   onRigStructureChanged?: () => void;
+  onLandmarkSelected?: (landmarkName: LandmarkName | null) => void;
+  onLandmarkChanged?: (
+    landmarkName: LandmarkName,
+    pos: [number, number, number],
+    mirroredPair?: { name: LandmarkName; pos: [number, number, number] }
+  ) => void;
+  onQualityReportChanged?: (report: QualityReport | null, undoCount: number, redoCount: number) => void;
+  onWeightPaintHistoryChanged?: (undoCount: number, redoCount: number) => void;
 }
 
 export class StudioEngine {
@@ -97,6 +145,55 @@ export class StudioEngine {
   private importedModelCapsuleScale = new THREE.Vector3(1, 1, 1);
   private currentImportedModelScale = new THREE.Vector3();
   private activeModelHasValidRig = true;
+
+  // Phase P1 & P2 Pipeline state & viewport overlays
+  private pipelineOverlayGroup: THREE.Group | null = null;
+  private p1CleanMesh: CleanMesh | null = null;
+  private p1NormalizedMesh: NormalizedMesh | null = null;
+  private p1CapsuleFit: CapsuleFit | null = null;
+  private p1BodyAnalysis: BodyAnalysis | null = null;
+  private p1ShowFacingArrow = true;
+  private p1ShowCapsule = true;
+  private p1ShowOldBbox = false;
+
+  private p2BodyAnalysis: BodyAnalysis | null = null;
+  private p2Landmarks: Landmarks | null = null;
+  private p2SkeletonFit: SkeletonFit | null = null;
+  private p2LandmarkOverrides: LandmarkOverrides = {};
+  private p2ArmsConfirmed = false;
+  private p2EditLandmarksEnabled = false;
+  private p2MirrorLandmarks = true;
+  private p2ShowLandmarks = true;
+  private p2ShowSkeleton = true;
+  private p2SelectedLandmark: LandmarkName | null = null;
+  private p2DraggingLandmark: LandmarkName | null = null;
+  private p2DragPlane = new THREE.Plane();
+  private p2LandmarkMeshes = new Map<
+    LandmarkName,
+    THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>
+  >();
+  private p2Raycaster = new THREE.Raycaster();
+  private p2Pointer = new THREE.Vector2();
+
+  // Phase P3-P5 Skinning, Quality Doctor, Heatmap & Weight Paint state
+  private p3SkinResult: SkinResult | null = null;
+  private p4QualityReport: QualityReport | null = null;
+  private p3SkinnedMesh: THREE.SkinnedMesh | null = null;
+  private p3HeatmapBone: string | null = null;
+  private p3SavedVertexColors = new Map<THREE.Material, boolean>();
+  private p3SavedColorAttr: THREE.BufferAttribute | null = null;
+  private p3HadSavedColorAttr = false;
+  private p5WeightPaintEnabled = false;
+  private p5PaintTool: WeightPaintTool = 'add';
+  private p5PaintBoneName = 'chest';
+  private p5PaintRadius = 0.14;
+  private p5PaintStrength = 0.6;
+  private p5PaintMirrorX = true;
+  private p5WeightUndoStack: WeightPaintDelta[][] = [];
+  private p5WeightRedoStack: WeightPaintDelta[][] = [];
+  private p5ActiveStrokeDeltas: WeightPaintDelta[] = [];
+  private p5IsPainting = false;
+  private p5ProofTimers: number[] = [];
 
   private frameId = 0;
   private disposed = false;
@@ -148,6 +245,12 @@ export class StudioEngine {
 
     canvas.addEventListener('webglcontextlost', this.handleContextLost);
     canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
+    canvas.addEventListener('pointerdown', this.handleLandmarkPointerDown);
+    canvas.addEventListener('pointermove', this.handleLandmarkPointerMove);
+    canvas.addEventListener('pointerup', this.handleLandmarkPointerUp);
+    canvas.addEventListener('pointerdown', this.handleWeightPaintPointerDown);
+    canvas.addEventListener('pointermove', this.handleWeightPaintPointerMove);
+    canvas.addEventListener('pointerup', this.handleWeightPaintPointerUp);
 
     // Scene + Fog
     this.scene = new THREE.Scene();
@@ -264,6 +367,12 @@ export class StudioEngine {
         onSelectBone: (boneName) => this.callbacks.onRigBoneSelected?.(boneName),
         onStructureChanged: () => {
           this.updateImportedModelCapsule(this.pendingRawModel ?? this.rig.rootGroup);
+          if (!this.pendingTemplateSkeleton && this.rig?.skeleton) {
+            const bonesByName: Record<string, THREE.Bone> = {};
+            for (const b of this.rig.skeleton.bones) bonesByName[b.name] = b;
+            this.rig.bonesByName = bonesByName;
+            this.poseController.setSkeleton(this.rig.skeleton, this.currentSkeletonType);
+          }
           this.callbacks.onRigStructureChanged?.();
         },
       },
@@ -506,6 +615,29 @@ export class StudioEngine {
   public redoRigEdit() { this.rigEditor.redo(); }
   public getRigUndoState() { return { undo: this.rigEditor.undoCount, redo: this.rigEditor.redoCount }; }
   public reskinRigBoneRegion(name: string) { return this.rigEditor.reskinBoneRegion(name); }
+  public dissolveRigBone(name: string) { this.rigEditor.dissolveBone(name); }
+  public syncRigBoneInverses(rootBoneName?: string) { this.rigEditor.syncBoneInverses(rootBoneName); }
+  public getRigGroups(): RigGroup[] { return this.rigEditor.getGroups(); }
+  public setRigGroups(groups: RigGroup[]) { return this.rigEditor.setGroups(groups); }
+  public createRigGroup(input: Omit<RigGroup, 'id'> & { id?: string }) { return this.rigEditor.createGroup(input); }
+  public createRigGroupFromChain(
+    rootBoneName: string,
+    overrides?: {
+      name?: string;
+      aliases?: string[];
+      kind?: RigGroupKind;
+      physics?: RigGroupPhysics;
+      limits?: RigGroupLimits;
+    }
+  ) {
+    return this.rigEditor.createGroupFromChain(rootBoneName, overrides);
+  }
+  public updateRigGroup(groupId: string, patch: Partial<Omit<RigGroup, 'id'>>) {
+    return this.rigEditor.updateGroup(groupId, patch);
+  }
+  public deleteRigGroup(groupId: string) { this.rigEditor.deleteGroup(groupId); }
+  public suggestRigGroups() { return this.rigEditor.suggestGroups(); }
+  public applySuggestedRigGroups() { return this.rigEditor.applySuggestedGroups(); }
 
   public setSocketGizmosVisible(visible: boolean) {
     this.sockets.setGizmosVisible(visible);
@@ -782,6 +914,8 @@ export class StudioEngine {
       this.skeletonHelper.dispose();
     }
     this.scene.remove(this.rig.rootGroup);
+    this.disposeGroupGeometriesSafe(this.rig.rootGroup);
+    this.clearPhase1Artifacts(true);
 
     const assetRoot = gltf.scene as THREE.Group;
     const normalizedRoot = normalizeImportedModelPivot(assetRoot, file.name.replace(/\.(glb|gltf)$/i, ''));
@@ -991,8 +1125,830 @@ export class StudioEngine {
     this.pendingTemplateSkeleton = null;
   }
 
+  private disposePipelineOverlays() {
+    this.p2LandmarkMeshes.clear();
+    if (!this.pipelineOverlayGroup) return;
+    this.scene.remove(this.pipelineOverlayGroup);
+    this.pipelineOverlayGroup.traverse((obj) => {
+      const m = obj as THREE.Mesh;
+      if (m.geometry) m.geometry.dispose();
+      const mat = (m as { material?: THREE.Material | THREE.Material[] }).material;
+      if (mat) {
+        const list = Array.isArray(mat) ? mat : [mat];
+        for (const item of list) {
+          const spriteMat = item as THREE.SpriteMaterial;
+          if (spriteMat.map) spriteMat.map.dispose();
+          item.dispose();
+        }
+      }
+    });
+    this.pipelineOverlayGroup = null;
+  }
+
+  private clearPhase1Artifacts(disposeMaterials = true) {
+    this.disposePipelineOverlays();
+    if (this.p1NormalizedMesh) {
+      this.p1NormalizedMesh.geometry.dispose();
+      this.p1NormalizedMesh = null;
+    }
+    if (this.p1CleanMesh) {
+      this.p1CleanMesh.geometry.dispose();
+      if (disposeMaterials) {
+        for (const mat of this.p1CleanMesh.materials) {
+          const std = mat as THREE.MeshStandardMaterial;
+          std.map?.dispose();
+          std.normalMap?.dispose();
+          std.roughnessMap?.dispose();
+          std.metalnessMap?.dispose();
+          std.dispose();
+        }
+      }
+      this.p1CleanMesh = null;
+    }
+    this.p1CapsuleFit = null;
+    this.p1BodyAnalysis = null;
+    this.p2BodyAnalysis = null;
+    this.p2Landmarks = null;
+    this.p2SkeletonFit = null;
+    this.p2LandmarkOverrides = {};
+    this.p2ArmsConfirmed = false;
+    this.p2SelectedLandmark = null;
+    this.p2DraggingLandmark = null;
+
+    this.clearProofTimers();
+    this.p3SkinResult = null;
+    this.p4QualityReport = null;
+    this.p3SkinnedMesh = null;
+    this.p3HeatmapBone = null;
+    this.p3SavedVertexColors.clear();
+    this.p3SavedColorAttr = null;
+    this.p3HadSavedColorAttr = false;
+    this.p5WeightPaintEnabled = false;
+    this.p5IsPainting = false;
+    this.p5ActiveStrokeDeltas = [];
+    this.p5WeightUndoStack = [];
+    this.p5WeightRedoStack = [];
+  }
+
+  private clearProofTimers() {
+    for (const id of this.p5ProofTimers) {
+      window.clearTimeout(id);
+    }
+    this.p5ProofTimers = [];
+  }
+
+  private disposeGroupGeometriesSafe(root: THREE.Object3D, keepMaterials: Set<THREE.Material> = new Set()) {
+    const disposedGeos = new Set<THREE.BufferGeometry>();
+    const disposedMats = new Set<THREE.Material>();
+    root.traverse((obj) => {
+      const m = obj as THREE.Mesh;
+      if (m.geometry && !disposedGeos.has(m.geometry)) {
+        disposedGeos.add(m.geometry);
+        m.geometry.dispose();
+      }
+      const mat = (m as { material?: THREE.Material | THREE.Material[] }).material;
+      if (mat) {
+        const list = Array.isArray(mat) ? mat : [mat];
+        for (const item of list) {
+          if (!keepMaterials.has(item) && !disposedMats.has(item)) {
+            disposedMats.add(item);
+            item.dispose();
+          }
+        }
+      }
+    });
+  }
+
+  private createFacingLabelSprite(text: string): THREE.Sprite {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(6, 6, 244, 52, 12);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#e0f2fe';
+      ctx.font = 'bold 24px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, 128, 33);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true });
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(0.62, 0.16, 1);
+    return sprite;
+  }
+
+  private rebuildPhase1Overlays() {
+    this.disposePipelineOverlays();
+    const capsule = this.p1CapsuleFit;
+    const norm = this.p1NormalizedMesh;
+    if (!capsule && !norm) return;
+
+    const group = new THREE.Group();
+    group.name = 'Phase1PipelineOverlays';
+
+    if (capsule && this.p1ShowCapsule) {
+      const capGeo = new THREE.CapsuleGeometry(capsule.radius, capsule.halfSegment * 2, 10, 24);
+      const capMat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.18,
+        depthWrite: false,
+      });
+      const capMesh = new THREE.Mesh(capGeo, capMat);
+      capMesh.position.set(capsule.center[0], capsule.center[1], capsule.center[2]);
+      capMesh.renderOrder = 10;
+      group.add(capMesh);
+
+      const wireMat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        wireframe: true,
+        transparent: true,
+        opacity: 0.42,
+        depthWrite: false,
+      });
+      const wireMesh = new THREE.Mesh(capGeo.clone(), wireMat);
+      wireMesh.position.copy(capMesh.position);
+      group.add(wireMesh);
+
+      if (this.p1ShowOldBbox) {
+        const bboxHalfSeg = Math.max(
+          0,
+          capsule.bboxComparison.height * 0.5 - capsule.bboxComparison.radius
+        );
+        const oldGeo = new THREE.CapsuleGeometry(
+          capsule.bboxComparison.radius,
+          bboxHalfSeg * 2,
+          8,
+          16
+        );
+        const oldWire = new THREE.Mesh(
+          oldGeo,
+          new THREE.MeshBasicMaterial({
+            color: 0xf59e0b,
+            wireframe: true,
+            transparent: true,
+            opacity: 0.55,
+            depthWrite: false,
+          })
+        );
+        oldWire.position.set(
+          capsule.bboxComparison.center[0],
+          capsule.bboxComparison.center[1],
+          capsule.bboxComparison.center[2]
+        );
+        group.add(oldWire);
+      }
+    }
+
+    if (this.p1ShowFacingArrow && norm) {
+      const h = norm.heightMeters || 1.8;
+      const r = capsule?.radius ?? 0.25;
+      const origin = new THREE.Vector3(
+        capsule?.centerXZ[0] ?? 0,
+        h * 0.58,
+        (capsule?.centerXZ[1] ?? 0) + r * 0.45
+      );
+      const len = Math.max(0.55, r * 2.2);
+      const arrow = new THREE.ArrowHelper(
+        new THREE.Vector3(0, 0, 1),
+        origin,
+        len,
+        0x22d3ee,
+        Math.min(0.22, len * 0.35),
+        0.13
+      );
+      group.add(arrow);
+
+      const label = this.createFacingLabelSprite('Mặt trước (+Z)');
+      label.position.set(origin.x, origin.y + 0.17, origin.z + len * 0.65);
+      label.renderOrder = 20;
+      group.add(label);
+    }
+
+    if (this.p2ShowSkeleton && this.p2SkeletonFit) {
+      const fit = this.p2SkeletonFit;
+      const offendingSet = new Set<string>();
+      for (const chk of fit.sanityChecks) {
+        if (chk.status === 'FAIL' && chk.offendingBones) {
+          for (const b of chk.offendingBones) offendingSet.add(b.split(' ')[0].split('.')[0]);
+        }
+      }
+      const linePositions: number[] = [];
+      const lineColors: number[] = [];
+      const colorTmp = new THREE.Color();
+      const sphereRadius = Math.max(0.011, (norm?.heightMeters ?? 1.8) * 0.0085);
+
+      for (const bone of fit.bones) {
+        const isOffending = offendingSet.has(bone.name);
+        const hex = isOffending
+          ? 0xef4444
+          : bone.confidence < 0.7
+            ? 0xf97316
+            : 0x22d3ee;
+        colorTmp.setHex(hex);
+
+        const jointMesh = new THREE.Mesh(
+          new THREE.SphereGeometry(sphereRadius, 10, 8),
+          new THREE.MeshBasicMaterial({
+            color: hex,
+            depthTest: false,
+            transparent: true,
+            opacity: 0.92,
+          })
+        );
+        jointMesh.position.set(bone.head[0], bone.head[1], bone.head[2]);
+        jointMesh.renderOrder = 26;
+        group.add(jointMesh);
+
+        linePositions.push(
+          bone.head[0],
+          bone.head[1],
+          bone.head[2],
+          bone.tail[0],
+          bone.tail[1],
+          bone.tail[2]
+        );
+        lineColors.push(
+          colorTmp.r,
+          colorTmp.g,
+          colorTmp.b,
+          colorTmp.r,
+          colorTmp.g,
+          colorTmp.b
+        );
+      }
+
+      if (linePositions.length > 0) {
+        const lineGeo = new THREE.BufferGeometry();
+        lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(linePositions, 3));
+        lineGeo.setAttribute('color', new THREE.Float32BufferAttribute(lineColors, 3));
+        const lineMat = new THREE.LineBasicMaterial({
+          vertexColors: true,
+          depthTest: false,
+          transparent: true,
+          opacity: 0.95,
+        });
+        const segs = new THREE.LineSegments(lineGeo, lineMat);
+        segs.renderOrder = 25;
+        group.add(segs);
+      }
+    }
+
+    if (this.p2ShowLandmarks && this.p2Landmarks) {
+      const lmRadius = Math.max(0.016, (norm?.heightMeters ?? 1.8) * 0.013);
+      for (const name of Object.keys(this.p2Landmarks.points) as LandmarkName[]) {
+        const pt = this.p2Landmarks.points[name];
+        const isSelected = this.p2SelectedLandmark === name;
+        const hex = isSelected
+          ? 0xfacc15
+          : pt.confidence < 0.7
+            ? 0xf97316
+            : pt.userEdited
+              ? 0x38bdf8
+              : 0x10b981;
+        const sphere = new THREE.Mesh(
+          new THREE.SphereGeometry(isSelected ? lmRadius * 1.35 : lmRadius, 14, 10),
+          new THREE.MeshBasicMaterial({
+            color: hex,
+            depthTest: false,
+            transparent: true,
+            opacity: 0.95,
+          })
+        );
+        sphere.position.set(pt.pos[0], pt.pos[1], pt.pos[2]);
+        sphere.userData.landmarkName = name;
+        sphere.renderOrder = 32;
+        group.add(sphere);
+        this.p2LandmarkMeshes.set(name, sphere);
+      }
+    }
+
+    this.pipelineOverlayGroup = group;
+    this.scene.add(group);
+  }
+
+  private getMirrorLandmarkPair(name: LandmarkName): LandmarkName | null {
+    if (name.endsWith('_l')) return `${name.slice(0, -2)}_r` as LandmarkName;
+    if (name.endsWith('_r')) return `${name.slice(0, -2)}_l` as LandmarkName;
+    return null;
+  }
+
+  private updateLandmarkRayCoords(ev: PointerEvent) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.p2Pointer.x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    this.p2Pointer.y = -((ev.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+    this.p2Raycaster.setFromCamera(this.p2Pointer, this.camera);
+  }
+
+  private handleLandmarkPointerDown = (ev: PointerEvent) => {
+    if (!this.p2EditLandmarksEnabled || !this.p2ShowLandmarks || this.p2LandmarkMeshes.size === 0) {
+      return;
+    }
+    this.updateLandmarkRayCoords(ev);
+    const meshes = Array.from(this.p2LandmarkMeshes.values());
+    const hits = this.p2Raycaster.intersectObjects(meshes, false);
+    if (hits.length === 0) return;
+
+    const hitMesh = hits[0].object as THREE.Mesh;
+    const lmName = hitMesh.userData.landmarkName as LandmarkName | undefined;
+    if (!lmName) return;
+
+    ev.stopPropagation();
+    this.p2SelectedLandmark = lmName;
+    this.p2DraggingLandmark = lmName;
+    this.controls.enabled = false;
+    const camDir = this.camera.getWorldDirection(new THREE.Vector3());
+    this.p2DragPlane.setFromNormalAndCoplanarPoint(camDir, hitMesh.position.clone());
+    this.callbacks.onLandmarkSelected?.(lmName);
+    this.rebuildPhase1Overlays();
+  };
+
+  private handleLandmarkPointerMove = (ev: PointerEvent) => {
+    if (!this.p2DraggingLandmark || !this.p2Landmarks) return;
+    this.updateLandmarkRayCoords(ev);
+
+    let nextPos: THREE.Vector3 | null = null;
+    if (this.pendingRawModel) {
+      const targetMeshes: THREE.Object3D[] = [];
+      this.pendingRawModel.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh && !obj.userData?.is_combat_gizmo) {
+          targetMeshes.push(obj);
+        }
+      });
+      const surfaceHits = this.p2Raycaster.intersectObjects(targetMeshes, false);
+      if (surfaceHits.length > 0) {
+        nextPos = surfaceHits[0].point.clone();
+      }
+    }
+    if (!nextPos) {
+      const fallback = new THREE.Vector3();
+      if (this.p2Raycaster.ray.intersectPlane(this.p2DragPlane, fallback)) {
+        nextPos = fallback;
+      }
+    }
+    if (!nextPos) return;
+
+    const name = this.p2DraggingLandmark;
+    const posTuple: [number, number, number] = [
+      Number(nextPos.x.toFixed(4)),
+      Number(nextPos.y.toFixed(4)),
+      Number(nextPos.z.toFixed(4)),
+    ];
+    this.p2Landmarks.points[name] = {
+      pos: posTuple,
+      confidence: 1,
+      userEdited: true,
+    };
+    this.p2LandmarkOverrides[name] = { pos: posTuple, userEdited: true };
+
+    const sphere = this.p2LandmarkMeshes.get(name);
+    if (sphere) sphere.position.set(posTuple[0], posTuple[1], posTuple[2]);
+
+    const symX = this.p2Landmarks.symmetryPlaneX ?? 0;
+    const mirrorName = this.p2MirrorLandmarks ? this.getMirrorLandmarkPair(name) : null;
+    if (mirrorName && this.p2Landmarks.points[mirrorName]) {
+      const mPos: [number, number, number] = [
+        Number((2 * symX - posTuple[0]).toFixed(4)),
+        posTuple[1],
+        posTuple[2],
+      ];
+      this.p2Landmarks.points[mirrorName] = {
+        pos: mPos,
+        confidence: 1,
+        userEdited: true,
+      };
+      this.p2LandmarkOverrides[mirrorName] = { pos: mPos, userEdited: true };
+      const mSphere = this.p2LandmarkMeshes.get(mirrorName);
+      if (mSphere) mSphere.position.set(mPos[0], mPos[1], mPos[2]);
+    }
+  };
+
+  private handleLandmarkPointerUp = () => {
+    if (!this.p2DraggingLandmark) return;
+    const name = this.p2DraggingLandmark;
+    this.p2DraggingLandmark = null;
+    this.controls.enabled = true;
+    const pt = this.p2Landmarks?.points[name];
+    if (pt) {
+      const mirrorName = this.p2MirrorLandmarks ? this.getMirrorLandmarkPair(name) : null;
+      const mirrorPt = mirrorName ? this.p2Landmarks?.points[mirrorName] : undefined;
+      this.callbacks.onLandmarkChanged?.(
+        name,
+        pt.pos,
+        mirrorName && mirrorPt ? { name: mirrorName, pos: mirrorPt.pos } : undefined
+      );
+    }
+  };
+
+  private attachNormalizedPipelinePreview(clean: CleanMesh, norm: NormalizedMesh, capsule: CapsuleFit) {
+    if (this.pendingRawModel) {
+      this.scene.remove(this.pendingRawModel);
+      this.pendingRawModel = null;
+    }
+    const group = new THREE.Group();
+    group.name = clean.sourceName || 'Pipeline_Normalized_Model';
+    const baseMat =
+      clean.materials[0] ??
+      new THREE.MeshStandardMaterial({
+        color: 0x94a3b8,
+        roughness: 0.65,
+        metalness: 0.15,
+      });
+    const mesh = new THREE.Mesh(norm.geometry.clone(), baseMat);
+    mesh.name = `${clean.sourceName || 'Body'}_Normalized`;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    group.add(mesh);
+
+    group.userData.importNormalizationScale = norm.scaleFactor;
+    group.userData.importOriginalPivot = [0, 0, 0];
+
+    this.pendingRawModel = group;
+    this.pendingRawClips = clean.existingClips ? [...clean.existingClips] : [];
+    this.rig.rootGroup.visible = false;
+    this.scene.add(group);
+    this.updateImportedModelCapsule(group);
+    // Sync StudioEngine capsule userData directly with robust P1 capsule
+    if (this.importedModelCapsule) {
+      this.importedModelCapsule.userData.radius = capsule.radius;
+      this.importedModelCapsule.userData.halfSegment = capsule.halfSegment;
+      this.importedModelCapsule.position.set(capsule.center[0], capsule.center[1], capsule.center[2]);
+    }
+    this.rebuildPhase1Overlays();
+  }
+
+  public async stageRawModelWithPipeline(
+    source: File | 'sample' | 'mau_tho',
+    options?: NormalizeOptions,
+    onProgress?: WorkerProgressCallback
+  ): Promise<{
+    cleanResult: StageResult<CleanMesh>;
+    normalizeResult?: StageResult<NormalizedMesh>;
+    capsuleResult?: StageResult<{ analysis: BodyAnalysis; capsule: CapsuleFit }>;
+    report?: ModelAnalysisReport;
+  }> {
+    this.exitPlaytest();
+    this.exitPoseAnimateMode();
+    this.mixer?.stopAllAction();
+    this.mixer = null;
+    this.currentAction = null;
+    this.activeModelHasValidRig = false;
+    this.hitboxes.dispose();
+    this.stagedOldHelperVisibility = this.skeletonHelper?.visible ?? null;
+    if (this.skeletonHelper) this.skeletonHelper.visible = false;
+    this.clearPendingTemplatePreview();
+    this.clearPhase1Artifacts();
+
+    let cleanResult: StageResult<CleanMesh>;
+    if (source === 'sample') {
+      const sample = buildUnriggedSampleMesh();
+      cleanResult = await sanitizeObject3D(sample, 'Unrigged_Knight_Mesh', {
+        inputHash: 'sample_unrigged_knight_v1',
+        useWorker: true,
+        onProgress,
+      });
+    } else if (source === 'mau_tho') {
+      const resp = await fetch('/testdata/mau_tho.glb');
+      if (!resp.ok || (resp.headers.get('content-type') || '').includes('text/html')) {
+        throw new Error('Không tìm thấy /testdata/mau_tho.glb trong thư mục public/testdata/.');
+      }
+      const buffer = await resp.arrayBuffer();
+      cleanResult = await runS0SanitizeFromBuffer(buffer, 'mau_tho.glb', {
+        useWorker: true,
+        onProgress,
+      });
+    } else {
+      const buffer = await source.arrayBuffer();
+      cleanResult = await runS0SanitizeFromBuffer(buffer, source.name, {
+        useWorker: true,
+        onProgress,
+      });
+    }
+
+    if (!cleanResult.ok || !cleanResult.data) {
+      return { cleanResult };
+    }
+
+    const clean = cleanResult.data;
+    this.p1CleanMesh = clean;
+
+    const normalizeResult = await runS1Normalize(clean, options ?? { targetHeightMeters: 1.8 }, {
+      useWorker: true,
+      onProgress,
+    });
+    if (!normalizeResult.ok || !normalizeResult.data) {
+      return { cleanResult, normalizeResult };
+    }
+    this.p1NormalizedMesh = normalizeResult.data;
+
+    const capsuleResult = await runS3Capsule(normalizeResult.data, undefined, {
+      useWorker: true,
+      onProgress,
+    });
+    if (!capsuleResult.ok || !capsuleResult.data) {
+      return { cleanResult, normalizeResult, capsuleResult };
+    }
+    this.p1BodyAnalysis = capsuleResult.data.analysis;
+    this.p1CapsuleFit = capsuleResult.data.capsule;
+
+    this.attachNormalizedPipelinePreview(clean, normalizeResult.data, capsuleResult.data.capsule);
+    const report = analyzeImportedModel(this.pendingRawModel!, clean.sourceName);
+    report.triangleCount = clean.triCount;
+    report.meshCount = clean.meshCount;
+    report.existingBoneCount = clean.existingBones?.length ?? 0;
+    report.skinnedMeshCount = clean.existingSkinnedMeshCount ?? 0;
+
+    return { cleanResult, normalizeResult, capsuleResult, report };
+  }
+
+  public async runPhase2Pipeline(
+    options?: {
+      overrides?: LandmarkOverrides;
+      armsConfirmed?: boolean;
+      mirrorEnforce?: boolean;
+      resetEdits?: boolean;
+    },
+    onProgress?: WorkerProgressCallback
+  ): Promise<{
+    analysisResult: StageResult<BodyAnalysis>;
+    landmarksResult?: StageResult<Landmarks>;
+    skeletonFitResult?: StageResult<SkeletonFit>;
+  }> {
+    if (!this.p1NormalizedMesh || !this.p1BodyAnalysis) {
+      throw new Error('Cần hoàn tất S1 Normalize và S3 Capsule trước khi chạy Phase 2.');
+    }
+    if (options?.resetEdits) {
+      this.p2LandmarkOverrides = {};
+      this.p2ArmsConfirmed = false;
+    } else {
+      if (options?.overrides) {
+        this.p2LandmarkOverrides = { ...options.overrides };
+      }
+      if (options?.armsConfirmed !== undefined) {
+        this.p2ArmsConfirmed = options.armsConfirmed;
+      }
+    }
+
+    const analysisResult = await runS2Analyze(this.p1NormalizedMesh, this.p1BodyAnalysis, {
+      useWorker: true,
+      onProgress,
+    });
+    if (!analysisResult.ok || !analysisResult.data) {
+      return { analysisResult };
+    }
+    this.p2BodyAnalysis = analysisResult.data;
+
+    const landmarksResult = await runS4Landmarks(
+      this.p1NormalizedMesh,
+      analysisResult.data,
+      this.p2LandmarkOverrides,
+      {
+        mirrorEnforce: options?.mirrorEnforce,
+        armsConfirmed: this.p2ArmsConfirmed,
+        onProgress,
+      }
+    );
+    if (!landmarksResult.ok || !landmarksResult.data) {
+      return { analysisResult, landmarksResult };
+    }
+    this.p2Landmarks = landmarksResult.data;
+
+    const skeletonFitResult = await runS5SkeletonFit(
+      this.p1NormalizedMesh,
+      analysisResult.data,
+      landmarksResult.data,
+      { onProgress }
+    );
+    if (skeletonFitResult.data) {
+      this.p2SkeletonFit = skeletonFitResult.data;
+    }
+    this.rebuildPhase1Overlays();
+
+    return { analysisResult, landmarksResult, skeletonFitResult };
+  }
+
+  public async rebuildSkeletonFromLandmarks(
+    overrides?: LandmarkOverrides,
+    options?: { armsConfirmed?: boolean; mirrorEnforce?: boolean }
+  ): Promise<{
+    landmarksResult: StageResult<Landmarks>;
+    skeletonFitResult: StageResult<SkeletonFit>;
+  }> {
+    if (!this.p1NormalizedMesh) {
+      throw new Error('Chưa có mô hình chuẩn hoá để dựng lại skeleton.');
+    }
+    if (!this.p2BodyAnalysis) {
+      const full = await this.runPhase2Pipeline({ overrides, ...options });
+      if (!full.landmarksResult || !full.skeletonFitResult) {
+        throw new Error('Không thể chạy S2/S4/S5 từ landmark.');
+      }
+      return {
+        landmarksResult: full.landmarksResult,
+        skeletonFitResult: full.skeletonFitResult,
+      };
+    }
+
+    if (overrides !== undefined) {
+      this.p2LandmarkOverrides = { ...overrides };
+    }
+    if (options?.armsConfirmed !== undefined) {
+      this.p2ArmsConfirmed = options.armsConfirmed;
+    }
+
+    const landmarksResult = await runS4Landmarks(
+      this.p1NormalizedMesh,
+      this.p2BodyAnalysis,
+      this.p2LandmarkOverrides,
+      {
+        mirrorEnforce: options?.mirrorEnforce,
+        armsConfirmed: this.p2ArmsConfirmed,
+      }
+    );
+    if (landmarksResult.data) {
+      this.p2Landmarks = landmarksResult.data;
+    }
+    const skeletonFitResult = await runS5SkeletonFit(
+      this.p1NormalizedMesh,
+      this.p2BodyAnalysis,
+      landmarksResult.data!
+    );
+    if (skeletonFitResult.data) {
+      this.p2SkeletonFit = skeletonFitResult.data;
+    }
+    this.rebuildPhase1Overlays();
+    return { landmarksResult, skeletonFitResult };
+  }
+
+  public setPhase2OverlayOptions(opts: {
+    editLandmarksEnabled?: boolean;
+    mirrorLandmarks?: boolean;
+    showLandmarks?: boolean;
+    showSkeleton?: boolean;
+    selectedLandmark?: LandmarkName | null;
+  }) {
+    if (opts.editLandmarksEnabled !== undefined) {
+      this.p2EditLandmarksEnabled = opts.editLandmarksEnabled;
+      if (!opts.editLandmarksEnabled) this.controls.enabled = true;
+    }
+    if (opts.mirrorLandmarks !== undefined) this.p2MirrorLandmarks = opts.mirrorLandmarks;
+    if (opts.showLandmarks !== undefined) this.p2ShowLandmarks = opts.showLandmarks;
+    if (opts.showSkeleton !== undefined) this.p2ShowSkeleton = opts.showSkeleton;
+    if (opts.selectedLandmark !== undefined) this.p2SelectedLandmark = opts.selectedLandmark;
+    this.rebuildPhase1Overlays();
+  }
+
+  public openRigEditorFromPipelineSkeleton(): { boneCount: number } {
+    const targetGroup = this.pendingRawModel;
+    if (!targetGroup || !this.p2SkeletonFit) {
+      throw new Error('Cần chạy S5 Skeleton Fit trước khi mở Rig Editor.');
+    }
+    this.clearPendingTemplatePreview();
+    const built = buildThreeSkeletonFromFit(this.p2SkeletonFit);
+    targetGroup.add(built.rootBone);
+    targetGroup.updateMatrixWorld(true);
+    this.updateImportedModelCapsule(targetGroup);
+    this.pendingTemplateSkeleton = built;
+    this.stagedSkeletonHelper = new THREE.SkeletonHelper(targetGroup);
+    this.stagedSkeletonHelper.visible = true;
+    this.scene.add(this.stagedSkeletonHelper);
+
+    // Hide landmark/skeleton fit preview lines when Rig Editor handles take over cleanly
+    this.p2EditLandmarksEnabled = false;
+    this.p2ShowSkeleton = false;
+    this.rebuildPhase1Overlays();
+
+    this.rigEditor.setRig(
+      targetGroup,
+      built.skeleton,
+      this.stagedSkeletonHelper,
+      this.pendingRawClips
+    );
+    this.rigEditor.setEnabled(true);
+    this.callbacks.onRigStructureChanged?.();
+    return { boneCount: built.skeleton.bones.length };
+  }
+
+  public async reorientPipelineS1(
+    options: NormalizeOptions,
+    capsuleOverrides?: CapsuleOverrides,
+    onProgress?: WorkerProgressCallback
+  ): Promise<{
+    normalizeResult?: StageResult<NormalizedMesh>;
+    capsuleResult?: StageResult<{ analysis: BodyAnalysis; capsule: CapsuleFit }>;
+  }> {
+    if (!this.p1CleanMesh) {
+      throw new Error('Chưa có mô hình sạch (S0) để chuẩn hoá lại.');
+    }
+    const normalizeResult = await runS1Normalize(this.p1CleanMesh, options, {
+      useWorker: true,
+      onProgress,
+    });
+    if (!normalizeResult.ok || !normalizeResult.data) {
+      return { normalizeResult };
+    }
+    if (this.p1NormalizedMesh && this.p1NormalizedMesh !== normalizeResult.data) {
+      this.p1NormalizedMesh.geometry.dispose();
+    }
+    this.p1NormalizedMesh = normalizeResult.data;
+
+    const capsuleResult = await runS3Capsule(normalizeResult.data, capsuleOverrides, {
+      useWorker: true,
+      onProgress,
+    });
+    if (capsuleResult.ok && capsuleResult.data) {
+      this.p1BodyAnalysis = capsuleResult.data.analysis;
+      this.p1CapsuleFit = capsuleResult.data.capsule;
+      this.p2BodyAnalysis = null;
+      this.p2Landmarks = null;
+      this.p2SkeletonFit = null;
+      this.p2LandmarkOverrides = {};
+      this.attachNormalizedPipelinePreview(
+        this.p1CleanMesh,
+        normalizeResult.data,
+        capsuleResult.data.capsule
+      );
+    }
+    return { normalizeResult, capsuleResult };
+  }
+
+  public async refitPipelineCapsule(
+    overrides?: CapsuleOverrides,
+    onProgress?: WorkerProgressCallback
+  ): Promise<StageResult<{ analysis: BodyAnalysis; capsule: CapsuleFit }>> {
+    if (!this.p1NormalizedMesh) {
+      throw new Error('Chưa có mô hình đã chuẩn hoá (S1) để Fit lại capsule.');
+    }
+    const res = await runS3Capsule(this.p1NormalizedMesh, overrides, {
+      useWorker: true,
+      onProgress,
+    });
+    if (res.ok && res.data) {
+      this.p1BodyAnalysis = res.data.analysis;
+      this.p1CapsuleFit = res.data.capsule;
+      if (this.importedModelCapsule) {
+        this.importedModelCapsule.userData.radius = res.data.capsule.radius;
+        this.importedModelCapsule.userData.halfSegment = res.data.capsule.halfSegment;
+        this.importedModelCapsule.position.set(
+          res.data.capsule.center[0],
+          res.data.capsule.center[1],
+          res.data.capsule.center[2]
+        );
+      }
+      this.rebuildPhase1Overlays();
+    }
+    return res;
+  }
+
+  public setPipelineOverlayOptions(opts: {
+    showFacingArrow?: boolean;
+    showCapsule?: boolean;
+    showOldBbox?: boolean;
+  }) {
+    if (opts.showFacingArrow !== undefined) this.p1ShowFacingArrow = opts.showFacingArrow;
+    if (opts.showCapsule !== undefined) this.p1ShowCapsule = opts.showCapsule;
+    if (opts.showOldBbox !== undefined) this.p1ShowOldBbox = opts.showOldBbox;
+    this.rebuildPhase1Overlays();
+  }
+
+  public cancelPipelineWork() {
+    pipelineWorker.cancelAll();
+  }
+
+  public useExistingSkeletonFromPipeline() {
+    if (!this.p1CleanMesh?.existingSkeletonRoot || !this.p1NormalizedMesh) {
+      throw new Error('Không tìm thấy skeleton sẵn có trong mô hình.');
+    }
+    const sourceClone = cloneSkeleton(this.p1CleanMesh.existingSkeletonRoot) as THREE.Group;
+    const wrapper = new THREE.Group();
+    wrapper.name = this.p1CleanMesh.sourceName || 'ExistingRig_Normalized';
+    this.p1NormalizedMesh.transformApplied.decompose(
+      sourceClone.position,
+      sourceClone.quaternion,
+      sourceClone.scale
+    );
+    sourceClone.updateMatrixWorld(true);
+    wrapper.add(sourceClone);
+    wrapper.updateMatrixWorld(true);
+    if (this.pendingRawModel) {
+      this.scene.remove(this.pendingRawModel);
+    }
+    this.pendingRawModel = wrapper;
+    this.scene.add(wrapper);
+    return this.executeAutoRig('human', true);
+  }
+
   public cancelStagedAutoRig() {
     this.clearPendingTemplatePreview();
+    this.clearPhase1Artifacts();
     if (this.pendingRawModel) {
       this.scene.remove(this.pendingRawModel);
       this.pendingRawModel = null;
@@ -1118,6 +2074,8 @@ export class StudioEngine {
     this.scene.remove(this.rig.rootGroup);
     this.scene.add(riggedRoot);
 
+    const savedP1Capsule = this.p1CapsuleFit;
+    this.clearPhase1Artifacts(false);
     this.pendingRawModel = null;
     this.pendingRawClips = [];
     this.currentSkeletonType = nextSkeletonType;
@@ -1136,6 +2094,16 @@ export class StudioEngine {
     };
     this.activeModelHasValidRig = true;
     this.updateImportedModelCapsule(riggedRoot);
+    const updatedCapsule = this.importedModelCapsule as THREE.Mesh | null;
+    if (savedP1Capsule && updatedCapsule) {
+      updatedCapsule.userData.radius = savedP1Capsule.radius;
+      updatedCapsule.userData.halfSegment = savedP1Capsule.halfSegment;
+      updatedCapsule.position.set(
+        savedP1Capsule.center[0],
+        savedP1Capsule.center[1],
+        savedP1Capsule.center[2]
+      );
+    }
     this.logImportedModelDiagnostics(riggedRoot, skeleton, clips, trackDiagnostics);
 
     this.skeletonHelper = new THREE.SkeletonHelper(riggedRoot);
@@ -1157,6 +2125,735 @@ export class StudioEngine {
       clips: preservedClips,
       characterName: this.rig.characterName,
     };
+  }
+
+  // === PHASE P3-P5: S6 GEO-VOXEL SKIN, S7 QUALITY DOCTOR, HEATMAP, WEIGHT PAINT, S8 PACKAGE ===
+
+  public getPipelineArtifacts() {
+    return {
+      cleanMesh: this.p1CleanMesh,
+      normalizedMesh: this.p1NormalizedMesh,
+      capsuleFit: this.p1CapsuleFit,
+      analysis: this.p2BodyAnalysis ?? this.p1BodyAnalysis,
+      landmarks: this.p2Landmarks,
+      skeletonFit: this.p2SkeletonFit,
+      skinResult: this.p3SkinResult,
+      qualityReport: this.p4QualityReport,
+    };
+  }
+
+  public async runPhase3Skinning(
+    options?: SkinOptions,
+    onProgress?: WorkerProgressCallback
+  ): Promise<{
+    skinResult: SkinResult;
+    qualityReport: QualityReport;
+    boneNames: string[];
+    clips: THREE.AnimationClip[];
+    characterName: string;
+    socketNames: string[];
+  }> {
+    if (!this.p1NormalizedMesh || !this.p1CapsuleFit || !this.p2Landmarks || !this.p2SkeletonFit) {
+      throw new Error('Cần hoàn tất Phase 1 (Normalize/Capsule) và Phase 2 (Landmark/Skeleton) trước khi Skin.');
+    }
+
+    const pos = this.p1NormalizedMesh.geometry.getAttribute('position').array as Float32Array;
+    const idx = (this.p1NormalizedMesh.geometry.getIndex()?.array as Uint32Array | undefined) ?? null;
+
+    const skinResult = await pipelineWorker.runSkinning(
+      {
+        positions: pos,
+        indices: idx,
+        vertexComponentIds: this.p1NormalizedMesh.vertexComponentIds,
+        rigidParts: this.p1NormalizedMesh.rigidParts,
+        skeletonFit: this.p2SkeletonFit,
+        landmarks: this.p2Landmarks,
+        options,
+      },
+      true,
+      onProgress
+    );
+
+    const charName = this.p1CleanMesh?.sourceName || 'BladeForge_Character';
+    const baseMaterial = this.p1CleanMesh?.materials[0];
+
+    const built = buildSkinnedGroupFromPipeline({
+      characterName: charName,
+      norm: this.p1NormalizedMesh,
+      capsule: this.p1CapsuleFit,
+      skeletonFit: this.p2SkeletonFit,
+      skinResult,
+      material: baseMaterial,
+    });
+
+    // Clear staged preview & dispose previous skinned geometries cleanly (keep p1CleanMesh materials!)
+    this.clearProofTimers();
+    this.clearPendingTemplatePreview();
+    const keepMats = new Set<THREE.Material>(this.p1CleanMesh?.materials ?? []);
+    if (this.pendingRawModel) {
+      this.scene.remove(this.pendingRawModel);
+      this.disposeGroupGeometriesSafe(this.pendingRawModel, keepMats);
+      this.pendingRawModel = null;
+    }
+
+    this.exitPlaytest();
+    this.exitPoseAnimateMode();
+    this.transformControls.detach();
+    this.hitboxes.dispose();
+    this.sockets.dispose();
+    this.playtest?.dispose();
+    this.playtest = null;
+    this.mixer?.stopAllAction();
+    this.mixer = null;
+    this.currentAction = null;
+    if (this.skeletonHelper) {
+      this.scene.remove(this.skeletonHelper);
+      this.skeletonHelper.dispose();
+      this.skeletonHelper = null;
+    }
+
+    // Restore heatmap state cleanly before swapping
+    this.p3SavedVertexColors.clear();
+    this.p3SavedColorAttr = null;
+    this.p3HadSavedColorAttr = false;
+
+    this.scene.remove(this.rig.rootGroup);
+    this.disposeGroupGeometriesSafe(this.rig.rootGroup, keepMats);
+
+    this.scene.add(built.rootGroup);
+
+    const preservedClips =
+      this.pendingRawClips.length > 0
+        ? [
+            ...built.clips,
+            ...this.pendingRawClips.filter(
+              (c) => !built.clips.some((bc) => normalizeClipName(bc.name) === normalizeClipName(c.name))
+            ),
+          ]
+        : built.clips;
+
+    remapAnimationTracksToSkeleton(built.skeleton, preservedClips);
+
+    const bonesByName: Record<string, THREE.Bone> = {};
+    for (const b of built.skeleton.bones) bonesByName[b.name] = b;
+
+    this.rig = {
+      rootGroup: built.rootGroup,
+      skeletonRootBone: built.skeleton.bones[0],
+      skeleton: built.skeleton,
+      bonesByName,
+      clips: preservedClips,
+      characterName: built.rootGroup.name,
+    };
+
+    this.p3SkinnedMesh = built.skinnedMesh;
+    this.p3SkinResult = skinResult;
+    this.p5WeightUndoStack = [];
+    this.p5WeightRedoStack = [];
+    this.p5ActiveStrokeDeltas = [];
+    this.p5IsPainting = false;
+    this.currentSkeletonType = 'human';
+
+    // Keep P1 overlays clean: turn off Stage-1/2 preview lines once skinned skeleton is active
+    this.p1ShowCapsule = false;
+    this.p1ShowFacingArrow = false;
+    this.p2EditLandmarksEnabled = false;
+    this.p2ShowSkeleton = false;
+    this.p2ShowLandmarks = false;
+    this.rebuildPhase1Overlays();
+
+    this.updateImportedModelCapsule(built.rootGroup);
+    if (this.importedModelCapsule && this.p1CapsuleFit) {
+      this.importedModelCapsule.userData.radius = this.p1CapsuleFit.radius;
+      this.importedModelCapsule.userData.halfSegment = this.p1CapsuleFit.halfSegment;
+      this.importedModelCapsule.position.set(
+        this.p1CapsuleFit.center[0],
+        this.p1CapsuleFit.center[1],
+        this.p1CapsuleFit.center[2]
+      );
+    }
+
+    this.skeletonHelper = new THREE.SkeletonHelper(built.rootGroup);
+    this.skeletonHelper.visible = false;
+    this.scene.add(this.skeletonHelper);
+
+    this.mixer = new THREE.AnimationMixer(built.rootGroup);
+    this.sockets = new WeaponSockets(built.skeleton, 'default');
+    this.sockets.adoptSocketsFromImportedRoot(built.rootGroup);
+    this.poseController.setSkeleton(built.skeleton, 'human');
+    this.rigEditor.setRig(built.rootGroup, built.skeleton, this.skeletonHelper, preservedClips);
+
+    if (this.p3HeatmapBone) {
+      this.applySkinHeatmap(this.p3HeatmapBone);
+    }
+
+    const qualityReport = this.recomputeQualityDoctor()!;
+    this.activeModelHasValidRig = qualityReport.grade !== 'Fail';
+
+    const idleClip = preservedClips.find((c) => /idle/i.test(c.name)) ?? preservedClips[0];
+    if (idleClip) {
+      this.isPlaying = false;
+      this.selectClip(idleClip.name);
+      this.seekTime(0);
+    }
+
+    this.callbacks.onRigStructureChanged?.();
+    this.callbacks.onWeightPaintHistoryChanged?.(0, 0);
+
+    return {
+      skinResult,
+      qualityReport,
+      boneNames: built.skeleton.bones.map((b) => b.name),
+      clips: preservedClips,
+      characterName: built.rootGroup.name,
+      socketNames: built.socketDefs.map((s) => s.name),
+    };
+  }
+
+  public recomputeQualityDoctor(): QualityReport | null {
+    if (
+      !this.p1NormalizedMesh ||
+      !this.p1CapsuleFit ||
+      !this.p2Landmarks ||
+      !this.p2SkeletonFit ||
+      !this.p3SkinResult
+    ) {
+      return null;
+    }
+    const report = evaluateQualityDoctorMath({
+      norm: this.p1NormalizedMesh,
+      capsule: this.p1CapsuleFit,
+      landmarks: this.p2Landmarks,
+      skeletonFit: this.p2SkeletonFit,
+      skinResult: this.p3SkinResult,
+    });
+    this.p4QualityReport = report;
+    this.activeModelHasValidRig = report.grade !== 'Fail';
+    this.callbacks.onQualityReportChanged?.(
+      report,
+      this.p5WeightUndoStack.length,
+      this.p5WeightRedoStack.length
+    );
+    return report;
+  }
+
+  public renderPoseThumbnails(): Record<DeformationPoseId, string> {
+    const result = {} as Record<DeformationPoseId, string>;
+    const poses: {
+      id: DeformationPoseId;
+      rotations: Record<string, [number, number, number]>;
+    }[] = [
+      { id: 'arm_raise_l_90', rotations: { upper_arm_l: [0, 0, Math.PI / 2] } },
+      { id: 'elbow_bend_90', rotations: { forearm_l: [0, Math.PI / 2, 0] } },
+      { id: 'knee_bend_90', rotations: { shin_l: [-Math.PI / 2, 0, 0] } },
+      { id: 'spine_bend_30', rotations: { spine: [Math.PI / 9, 0, 0], chest: [Math.PI / 18, 0, 0] } },
+      { id: 'head_yaw_60', rotations: { head: [0, Math.PI / 3, 0] } },
+      { id: 'hip_abduction_30', rotations: { thigh_l: [0, 0, Math.PI / 6] } },
+    ];
+
+    if (
+      !this.p1NormalizedMesh ||
+      !this.p1CapsuleFit ||
+      !this.p2SkeletonFit ||
+      !this.p3SkinResult
+    ) {
+      return result;
+    }
+
+    const size = 120;
+    const rt = new THREE.WebGLRenderTarget(size, size, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+    });
+    const thumbScene = new THREE.Scene();
+    thumbScene.background = new THREE.Color(0x0f131b);
+    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 1.0);
+    const dir = new THREE.DirectionalLight(0xffffff, 1.8);
+    dir.position.set(2.5, 4.0, 3.5);
+    thumbScene.add(hemi, dir);
+
+    const h = Math.max(0.5, this.p1NormalizedMesh.heightMeters || 1.8);
+    const cam = new THREE.PerspectiveCamera(36, 1, 0.05, 30);
+    cam.position.set(0.55 * h, h * 0.58, h * 1.85);
+    cam.lookAt(0, h * 0.5, 0);
+
+    const thumbMat = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      roughness: 0.55,
+      metalness: 0.15,
+    });
+
+    const built = buildSkinnedGroupFromPipeline({
+      characterName: 'DoctorThumb',
+      norm: this.p1NormalizedMesh,
+      capsule: this.p1CapsuleFit,
+      skeletonFit: this.p2SkeletonFit,
+      skinResult: this.p3SkinResult,
+      material: thumbMat,
+    });
+    thumbScene.add(built.rootGroup);
+
+    const restQuats = new Map<string, THREE.Quaternion>();
+    for (const b of built.skeleton.bones) {
+      restQuats.set(b.name, b.quaternion.clone());
+    }
+
+    const pixels = new Uint8Array(size * size * 4);
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const prevTarget = this.renderer.getRenderTarget();
+
+    try {
+      for (const pose of poses) {
+        // Reset rest pose
+        for (const b of built.skeleton.bones) {
+          const rq = restQuats.get(b.name);
+          if (rq) b.quaternion.copy(rq);
+        }
+        // Apply pose delta
+        for (const [bName, [rx, ry, rz]] of Object.entries(pose.rotations)) {
+          const b = built.skeleton.bones.find((x) => x.name === bName);
+          if (b) {
+            const dq = new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz, 'XYZ'));
+            b.quaternion.multiply(dq).normalize();
+          }
+        }
+        built.rootGroup.updateMatrixWorld(true);
+        built.skeleton.update();
+
+        this.renderer.setRenderTarget(rt);
+        this.renderer.clear();
+        this.renderer.render(thumbScene, cam);
+        this.renderer.readRenderTargetPixels(rt, 0, 0, size, size, pixels);
+
+        if (ctx) {
+          const img = ctx.createImageData(size, size);
+          for (let y = 0; y < size; y++) {
+            const srcRow = (size - 1 - y) * size * 4;
+            const dstRow = y * size * 4;
+            for (let x = 0; x < size * 4; x++) {
+              img.data[dstRow + x] = pixels[srcRow + x];
+            }
+          }
+          ctx.putImageData(img, 0, 0);
+          result[pose.id] = canvas.toDataURL('image/png');
+        }
+      }
+    } finally {
+      this.renderer.setRenderTarget(prevTarget);
+      built.skinnedMesh.geometry.dispose();
+      thumbMat.dispose();
+      rt.dispose();
+    }
+
+    return result;
+  }
+
+  public playProofAnimation() {
+    if (!this.hasValidRig() || !this.mixer) return;
+    this.clearProofTimers();
+
+    // Ensure Idle, Walk, Slash clips are present
+    const ensureProof = () => {
+      const generated = buildPipelineProofClips(this.rig.skeleton);
+      for (const g of generated) {
+        if (!this.rig.clips.some((c) => normalizeClipName(c.name) === normalizeClipName(g.name))) {
+          this.rig.clips.push(g);
+        }
+      }
+    };
+    ensureProof();
+
+    const findClip = (re: RegExp) =>
+      this.rig.clips.find((c) => re.test(c.name))?.name ?? this.rig.clips[0]?.name;
+
+    const idleName = findClip(/idle/i);
+    const walkName = findClip(/walk|run/i);
+    const slashName = findClip(/slash/i);
+
+    this.setPlaying(true);
+    if (idleName) this.selectClip(idleName);
+
+    const t1 = window.setTimeout(() => {
+      if (!this.disposed && walkName) {
+        this.setPlaying(true);
+        this.selectClip(walkName);
+      }
+    }, 1000);
+
+    const t2 = window.setTimeout(() => {
+      if (!this.disposed && slashName) {
+        this.setPlaying(true);
+        this.selectClipWithOptions(slashName, { loop: false, speed: 1 });
+      }
+    }, 2000);
+
+    const t3 = window.setTimeout(() => {
+      if (!this.disposed && idleName) {
+        this.selectClip(idleName);
+      }
+    }, 3000);
+
+    this.p5ProofTimers.push(t1, t2, t3);
+  }
+
+  public applySkinHeatmap(boneName: string | null) {
+    this.p3HeatmapBone = boneName;
+    const mesh = this.p3SkinnedMesh;
+    if (!mesh || !this.p3SkinResult) return;
+
+    const geo = mesh.geometry;
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+
+    if (!boneName) {
+      if (this.p3HadSavedColorAttr && this.p3SavedColorAttr) {
+        geo.setAttribute('color', this.p3SavedColorAttr);
+      } else {
+        geo.deleteAttribute('color');
+      }
+      this.p3SavedColorAttr = null;
+      this.p3HadSavedColorAttr = false;
+      for (const m of mats) {
+        const prev = this.p3SavedVertexColors.get(m);
+        if (prev !== undefined) {
+          (m as THREE.MeshStandardMaterial).vertexColors = prev;
+          m.needsUpdate = true;
+        }
+      }
+      this.p3SavedVertexColors.clear();
+      return;
+    }
+
+    const boneIdx = this.p3SkinResult.boneNames.indexOf(boneName);
+    if (boneIdx < 0) return;
+
+    if (!this.p3HadSavedColorAttr && this.p3SavedVertexColors.size === 0) {
+      const existingColor = geo.getAttribute('color');
+      if (existingColor instanceof THREE.BufferAttribute) {
+        this.p3SavedColorAttr = existingColor.clone();
+        this.p3HadSavedColorAttr = true;
+      } else {
+        this.p3SavedColorAttr = null;
+        this.p3HadSavedColorAttr = false;
+      }
+      for (const m of mats) {
+        this.p3SavedVertexColors.set(m, Boolean((m as THREE.MeshStandardMaterial).vertexColors));
+      }
+    }
+
+    const colors = computeWeightHeatmapColors(
+      this.p3SkinResult.indices,
+      this.p3SkinResult.weights,
+      boneIdx,
+      this.p3SkinResult.vertexCount
+    );
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    for (const m of mats) {
+      (m as THREE.MeshStandardMaterial).vertexColors = true;
+      m.needsUpdate = true;
+    }
+  }
+
+  public setWeightPaintOptions(opts: {
+    enabled?: boolean;
+    tool?: WeightPaintTool;
+    boneName?: string;
+    radius?: number;
+    strength?: number;
+    mirrorX?: boolean;
+  }) {
+    if (opts.enabled !== undefined) {
+      this.p5WeightPaintEnabled = opts.enabled;
+      if (opts.enabled) {
+        this.p2EditLandmarksEnabled = false;
+        this.controls.enabled = true;
+      } else {
+        this.p5IsPainting = false;
+        this.controls.enabled = true;
+      }
+    }
+    if (opts.tool !== undefined) this.p5PaintTool = opts.tool;
+    if (opts.boneName !== undefined) {
+      this.p5PaintBoneName = opts.boneName;
+      if (this.p3HeatmapBone !== null) {
+        this.applySkinHeatmap(opts.boneName);
+      }
+    }
+    if (opts.radius !== undefined) this.p5PaintRadius = Math.max(0.02, opts.radius);
+    if (opts.strength !== undefined) this.p5PaintStrength = Math.max(0.05, Math.min(1, opts.strength));
+    if (opts.mirrorX !== undefined) this.p5PaintMirrorX = opts.mirrorX;
+  }
+
+  public getWeightPaintHistoryCounts() {
+    return {
+      undoCount: this.p5WeightUndoStack.length,
+      redoCount: this.p5WeightRedoStack.length,
+    };
+  }
+
+  private syncPaintedSkinBuffersToMesh() {
+    if (!this.p3SkinnedMesh || !this.p3SkinResult) return;
+    const geo = this.p3SkinnedMesh.geometry;
+    const idxAttr = geo.getAttribute('skinIndex') as THREE.BufferAttribute | undefined;
+    const wtAttr = geo.getAttribute('skinWeight') as THREE.BufferAttribute | undefined;
+    if (idxAttr && idxAttr.array instanceof Uint16Array) {
+      idxAttr.array.set(this.p3SkinResult.indices);
+      idxAttr.needsUpdate = true;
+    } else {
+      geo.setAttribute(
+        'skinIndex',
+        new THREE.Uint16BufferAttribute(new Uint16Array(this.p3SkinResult.indices), 4)
+      );
+    }
+    if (wtAttr && wtAttr.array instanceof Float32Array) {
+      wtAttr.array.set(this.p3SkinResult.weights);
+      wtAttr.needsUpdate = true;
+    } else {
+      geo.setAttribute(
+        'skinWeight',
+        new THREE.Float32BufferAttribute(new Float32Array(this.p3SkinResult.weights), 4)
+      );
+    }
+    if (this.p3HeatmapBone) {
+      this.applySkinHeatmap(this.p3HeatmapBone);
+    }
+  }
+
+  public undoWeightPaint(): QualityReport | null {
+    const deltas = this.p5WeightUndoStack.pop();
+    if (!deltas || !this.p3SkinResult) return this.p4QualityReport;
+    applyWeightDelta(this.p3SkinResult.indices, this.p3SkinResult.weights, deltas, 'undo');
+    this.p5WeightRedoStack.push(deltas);
+    this.syncPaintedSkinBuffersToMesh();
+    const report = this.recomputeQualityDoctor();
+    this.callbacks.onWeightPaintHistoryChanged?.(
+      this.p5WeightUndoStack.length,
+      this.p5WeightRedoStack.length
+    );
+    return report;
+  }
+
+  public redoWeightPaint(): QualityReport | null {
+    const deltas = this.p5WeightRedoStack.pop();
+    if (!deltas || !this.p3SkinResult) return this.p4QualityReport;
+    applyWeightDelta(this.p3SkinResult.indices, this.p3SkinResult.weights, deltas, 'redo');
+    this.p5WeightUndoStack.push(deltas);
+    this.syncPaintedSkinBuffersToMesh();
+    const report = this.recomputeQualityDoctor();
+    this.callbacks.onWeightPaintHistoryChanged?.(
+      this.p5WeightUndoStack.length,
+      this.p5WeightRedoStack.length
+    );
+    return report;
+  }
+
+  private applyWeightPaintRayHit(ev: PointerEvent): boolean {
+    if (!this.p3SkinnedMesh || !this.p3SkinResult || !this.p1NormalizedMesh) return false;
+    this.updateLandmarkRayCoords(ev);
+    const hits = this.p2Raycaster.intersectObject(this.p3SkinnedMesh, false);
+    if (hits.length === 0) return false;
+
+    const localPt = this.p3SkinnedMesh.worldToLocal(hits[0].point.clone());
+    const targetBoneIndex = this.p3SkinResult.boneNames.indexOf(this.p5PaintBoneName);
+    if (targetBoneIndex < 0) return false;
+
+    const pos = this.p1NormalizedMesh.geometry.getAttribute('position').array as Float32Array;
+    const meshIndices =
+      (this.p1NormalizedMesh.geometry.getIndex()?.array as Uint32Array | undefined) ?? null;
+
+    const strokeDeltas = applyWeightPaintStrokeMath({
+      positions: pos,
+      meshIndices,
+      skinIndices: this.p3SkinResult.indices,
+      skinWeights: this.p3SkinResult.weights,
+      boneNames: this.p3SkinResult.boneNames,
+      targetBoneIndex,
+      hitPoint: [localPt.x, localPt.y, localPt.z],
+      tool: this.p5PaintTool,
+      radiusMeters: this.p5PaintRadius,
+      strength: this.p5PaintStrength,
+      mirrorX: this.p5PaintMirrorX,
+    });
+
+    if (strokeDeltas.length > 0) {
+      // Merge stroke deltas sequentially by vertexIndex so undo restores exact stroke-start weights
+      const merged = new Map<number, WeightPaintDelta>();
+      for (const prev of this.p5ActiveStrokeDeltas) {
+        merged.set(prev.vertexIndex, prev);
+      }
+      for (const next of strokeDeltas) {
+        const existing = merged.get(next.vertexIndex);
+        if (existing) {
+          existing.nextIndices = next.nextIndices;
+          existing.nextWeights = next.nextWeights;
+        } else {
+          merged.set(next.vertexIndex, next);
+        }
+      }
+      this.p5ActiveStrokeDeltas = Array.from(merged.values());
+      this.syncPaintedSkinBuffersToMesh();
+    }
+    return true;
+  }
+
+  private handleWeightPaintPointerDown = (ev: PointerEvent) => {
+    if (
+      !this.p5WeightPaintEnabled ||
+      this.inPlaytest ||
+      this.inPoseAnimate ||
+      this.p2EditLandmarksEnabled ||
+      ev.button !== 0
+    ) {
+      return;
+    }
+    this.p5ActiveStrokeDeltas = [];
+    const hit = this.applyWeightPaintRayHit(ev);
+    if (!hit) return;
+    ev.stopPropagation();
+    this.p5IsPainting = true;
+    this.controls.enabled = false;
+  };
+
+  private handleWeightPaintPointerMove = (ev: PointerEvent) => {
+    if (!this.p5IsPainting) return;
+    this.applyWeightPaintRayHit(ev);
+  };
+
+  private handleWeightPaintPointerUp = () => {
+    if (!this.p5IsPainting) return;
+    this.p5IsPainting = false;
+    this.controls.enabled = true;
+    if (this.p5ActiveStrokeDeltas.length > 0) {
+      this.p5WeightUndoStack.push(this.p5ActiveStrokeDeltas);
+      if (this.p5WeightUndoStack.length > 50) {
+        this.p5WeightUndoStack.shift();
+      }
+      this.p5WeightRedoStack = [];
+      this.p5ActiveStrokeDeltas = [];
+      this.recomputeQualityDoctor();
+      this.callbacks.onWeightPaintHistoryChanged?.(
+        this.p5WeightUndoStack.length,
+        this.p5WeightRedoStack.length
+      );
+    }
+  };
+
+  public async exportS8Package(): Promise<{
+    glbBuffer: ArrayBuffer;
+    profileJson: string;
+    profile: CharacterProfile;
+  }> {
+    if (
+      !this.p1NormalizedMesh ||
+      !this.p1CapsuleFit ||
+      !this.p2Landmarks ||
+      !this.p2SkeletonFit ||
+      !this.p3SkinResult ||
+      !this.p4QualityReport
+    ) {
+      throw new Error('Cần hoàn tất pipeline (đến S7 Quality Doctor) trước khi xuất gói S8.');
+    }
+    return exportPipelineCharacterPackage({
+      characterName: this.rig.characterName || this.p1CleanMesh?.sourceName || 'BladeForge_Character',
+      sourceFileName: this.p1CleanMesh?.sourceName || 'character.glb',
+      norm: this.p1NormalizedMesh,
+      capsule: this.p1CapsuleFit,
+      landmarks: this.p2Landmarks,
+      skeletonFit: this.p2SkeletonFit,
+      quality: this.p4QualityReport,
+      skinResult: this.p3SkinResult,
+      clips: this.rig.clips,
+      material: this.p1CleanMesh?.materials[0],
+    });
+  }
+
+  public async importS8Package(
+    glbFile: File,
+    profileFile?: File | null
+  ): Promise<{
+    profile: CharacterProfile;
+    boneNames: string[];
+    socketNames: string[];
+    clips: THREE.AnimationClip[];
+  }> {
+    const glbBuffer = await glbFile.arrayBuffer();
+    const profileJson = profileFile ? await profileFile.text() : null;
+    const res = await importPipelineCharacterPackage(glbBuffer, profileJson);
+    if (!res.ok || !res.data) {
+      throw new Error(res.errors.join(' ') || 'Không thể nhập gói S8.');
+    }
+
+    this.exitPlaytest();
+    this.exitPoseAnimateMode();
+    this.transformControls.detach();
+    this.hitboxes.dispose();
+    this.sockets.dispose();
+    this.playtest?.dispose();
+    this.playtest = null;
+    this.mixer?.stopAllAction();
+    this.mixer = null;
+    this.currentAction = null;
+    this.clearPendingTemplatePreview();
+    if (this.pendingRawModel) {
+      this.scene.remove(this.pendingRawModel);
+      this.disposeGroupGeometriesSafe(this.pendingRawModel);
+      this.pendingRawModel = null;
+    }
+    this.pendingRawClips = [];
+    this.clearPhase1Artifacts(true);
+
+    if (this.skeletonHelper) {
+      this.scene.remove(this.skeletonHelper);
+      this.skeletonHelper.dispose();
+    }
+    this.scene.remove(this.rig.rootGroup);
+    this.disposeGroupGeometriesSafe(this.rig.rootGroup);
+
+    const { group, skeleton, boneNames, socketNames, clips, profile } = res.data;
+    resetSkeletonToBindPose(group, skeleton);
+    const bonesByName: Record<string, THREE.Bone> = {};
+    for (const b of skeleton.bones) bonesByName[b.name] = b;
+
+    const rigValid = profile.grade !== 'Fail' && boneNames.length > 0;
+    this.rig = {
+      rootGroup: group,
+      skeletonRootBone: skeleton.bones[0] ?? new THREE.Bone(),
+      skeleton,
+      bonesByName,
+      clips,
+      characterName: profile.characterName || group.name || 'Imported_S8_Character',
+    };
+    this.activeModelHasValidRig = rigValid;
+    this.scene.add(group);
+    this.skeletonHelper = new THREE.SkeletonHelper(group);
+    this.skeletonHelper.visible = false;
+    this.scene.add(this.skeletonHelper);
+
+    this.mixer = new THREE.AnimationMixer(group);
+    this.sockets = new WeaponSockets(skeleton, 'default', rigValid);
+    this.sockets.adoptSocketsFromImportedRoot(group);
+    this.poseController.setSkeleton(skeleton, 'human');
+    this.rigEditor.setRig(group, skeleton, this.skeletonHelper, clips);
+
+    this.updateImportedModelCapsule(group);
+    if (this.importedModelCapsule && profile.capsule) {
+      this.importedModelCapsule.userData.radius = profile.capsule.radius;
+      this.importedModelCapsule.userData.halfSegment = profile.capsule.halfSegment;
+      this.importedModelCapsule.position.set(
+        profile.capsule.center[0],
+        profile.capsule.center[1],
+        profile.capsule.center[2]
+      );
+    }
+
+    const idleClip = clips.find((c) => /idle/i.test(c.name)) ?? clips[0];
+    if (idleClip) this.selectClip(idleClip.name);
+    this.callbacks.onRigStructureChanged?.();
+
+    return { profile, boneNames, socketNames, clips };
   }
 
   // === PHASE K & K+: POSE & KEYFRAME ANIMATOR HOOKS ===
@@ -1495,9 +3192,18 @@ export class StudioEngine {
     const canvas = this.renderer.domElement;
     canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
+    canvas.removeEventListener('pointerdown', this.handleLandmarkPointerDown);
+    canvas.removeEventListener('pointermove', this.handleLandmarkPointerMove);
+    canvas.removeEventListener('pointerup', this.handleLandmarkPointerUp);
+    canvas.removeEventListener('pointerdown', this.handleWeightPaintPointerDown);
+    canvas.removeEventListener('pointermove', this.handleWeightPaintPointerMove);
+    canvas.removeEventListener('pointerup', this.handleWeightPaintPointerUp);
 
+    this.clearProofTimers();
     this.poseController.dispose();
     this.rigEditor.dispose();
+    this.clearPhase1Artifacts();
+    pipelineWorker.dispose();
     this.playtest?.dispose();
     this.hitboxes.dispose();
     this.sockets.dispose();

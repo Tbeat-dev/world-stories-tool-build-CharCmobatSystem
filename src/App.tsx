@@ -42,6 +42,20 @@ import type {
   SkeletonType,
 } from './rigging/AutoRigWorkflow';
 import { DEFAULT_RIG_EXTRAS, type RigExtras, type RigTemplateId } from './rigging/RigTemplates';
+import type { Phase1PipelineState } from './pipeline/Phase1PipelineSection';
+import type { Phase2PipelineState } from './pipeline/Phase2RigSection';
+import type { Phase3_5PipelineState } from './pipeline/Phase3_5StudioSection';
+import {
+  loadPipelineProfileCache,
+  savePipelineProfileCache,
+} from './pipeline/localProfileCache';
+import type {
+  CapsuleOverrides,
+  LandmarkName,
+  NormalizeOptions,
+  SkinOptions,
+  WeightPaintTool,
+} from './pipeline/types';
 import {
   AnimatorUndoStack,
   createAuthoredClipFromBindPose,
@@ -186,6 +200,54 @@ export function App() {
   const [rigSummary, setRigSummary] = useState<RigQualitySummary | null>(null);
   const [rigError, setRigError] = useState<string | null>(null);
   const [selectedRigBone, setSelectedRigBone] = useState<string | null>(null);
+  const [p1State, setP1State] = useState<Phase1PipelineState>({
+    busy: false,
+    progressText: null,
+    progressRatio: 0,
+    cleanResult: null,
+    normalizeResult: null,
+    capsuleResult: null,
+    normalizeOptions: { targetHeightMeters: 1.8, extraRotateYDeg: 0, flipFacing180: false },
+    capsuleOverrides: {},
+    showFacingArrow: true,
+    showCapsule: true,
+    showOldBbox: false,
+  });
+  const [p2State, setP2State] = useState<Phase2PipelineState>({
+    busy: false,
+    analysisResult: null,
+    landmarksResult: null,
+    skeletonFitResult: null,
+    landmarkOverrides: {},
+    armsConfirmed: false,
+    editLandmarksEnabled: false,
+    mirrorLandmarks: true,
+    showLandmarks: true,
+    showSkeleton: true,
+    selectedLandmark: null,
+  });
+  const [p35State, setP35State] = useState<Phase3_5PipelineState>({
+    busy: false,
+    progressText: null,
+    wizardActive: false,
+    wizardPausedReason: null,
+    skinOptions: { hardness: 3, smoothIterations: 3 },
+    skinResult: null,
+    skinMs: 0,
+    qualityReport: null,
+    poseThumbnails: {},
+    heatmapEnabled: false,
+    heatmapBone: 'upper_arm_l',
+    weightPaintEnabled: false,
+    paintTool: 'add',
+    paintBone: 'upper_arm_l',
+    paintRadius: 0.14,
+    paintStrength: 0.6,
+    paintMirrorX: true,
+    paintUndoCount: 0,
+    paintRedoCount: 0,
+    cacheLoadedNote: null,
+  });
 
   // === PHASE K & K+: POSE & KEYFRAME ANIMATOR STATE ===
   const [boneHierarchy, setBoneHierarchy] = useState<
@@ -236,7 +298,8 @@ export function App() {
   const modelRigValid =
     project.character.status !== 'raw' &&
     project.character.rig !== null &&
-    project.character.rig.boneCount > 0;
+    project.character.rig.boneCount > 0 &&
+    project.character.rigGrade !== 'Fail';
   const characterName = project.character.name;
   const boneNaming = project.boneNaming;
   const sockets = useMemo(
@@ -374,8 +437,83 @@ export function App() {
       onRigStructureChanged: () => {
         const activeEngine = engineRef.current;
         if (!activeEngine) return;
+        const nextBoneNames = activeEngine.getBoneNames();
+        const nextGroups = activeEngine.getRigGroups();
         setBoneHierarchy(activeEngine.getBoneHierarchy());
-        setBoneNames(activeEngine.getBoneNames());
+        setBoneNames(nextBoneNames);
+        setProject((prev) => ({
+          ...prev,
+          character: {
+            ...prev.character,
+            rig: prev.character.rig
+              ? {
+                  ...prev.character.rig,
+                  boneCount: nextBoneNames.length,
+                  boneMapHash: computeBoneMapHash(nextBoneNames),
+                  groups: nextGroups,
+                }
+              : prev.character.rig,
+          },
+        }));
+      },
+      onLandmarkSelected: (lmName) => {
+        setP2State((prev) => ({ ...prev, selectedLandmark: lmName }));
+      },
+      onLandmarkChanged: (lmName, pos, mirroredPair) => {
+        setP2State((prev) => {
+          const nextOverrides = {
+            ...prev.landmarkOverrides,
+            [lmName]: { pos, userEdited: true },
+            ...(mirroredPair ? { [mirroredPair.name]: { pos: mirroredPair.pos, userEdited: true } } : {}),
+          };
+          const prevLm = prev.landmarksResult?.data;
+          const nextLmResult =
+            prevLm && prev.landmarksResult
+              ? {
+                  ...prev.landmarksResult,
+                  data: {
+                    ...prevLm,
+                    points: {
+                      ...prevLm.points,
+                      [lmName]: { pos, confidence: 1, userEdited: true },
+                      ...(mirroredPair
+                        ? { [mirroredPair.name]: { pos: mirroredPair.pos, confidence: 1, userEdited: true } }
+                        : {}),
+                    },
+                  },
+                }
+              : prev.landmarksResult;
+          return {
+            ...prev,
+            landmarkOverrides: nextOverrides,
+            landmarksResult: nextLmResult,
+          };
+        });
+      },
+      onQualityReportChanged: (report, uCount, rCount) => {
+        setP35State((prev) => ({
+          ...prev,
+          qualityReport: report,
+          paintUndoCount: uCount,
+          paintRedoCount: rCount,
+        }));
+        if (report) {
+          setProject((prev) => ({
+            ...prev,
+            character: {
+              ...prev.character,
+              rigGrade: report.grade,
+              status: report.grade === 'Fail' ? 'raw' : 'ready',
+            },
+          }));
+        }
+      },
+      onWeightPaintHistoryChanged: (uCount, rCount) => {
+        setP35State((prev) => ({
+          ...prev,
+          paintUndoCount: uCount,
+          paintRedoCount: rCount,
+        }));
       },
     });
 
@@ -389,6 +527,7 @@ export function App() {
       socketDefs: initialSockets,
       threeClips: engineClips,
       equippedProp: 'longsword',
+      rigGroups: engine.getRigGroups(),
     });
 
     // Restore localStorage legacy v1 draft cleanly if available
@@ -588,11 +727,20 @@ export function App() {
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
+        if (activeStep === 'character' && p35State.weightPaintEnabled) {
+          if (e.shiftKey) handleRedoWeightPaint();
+          else handleUndoWeightPaint();
+        } else {
+          if (e.shiftKey) handleRedo();
+          else handleUndo();
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
-        handleRedo();
+        if (activeStep === 'character' && p35State.weightPaintEnabled) {
+          handleRedoWeightPaint();
+        } else {
+          handleRedo();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -876,6 +1024,13 @@ export function App() {
       engineRef.current?.applySocketDefs(
         socketsToSocketDefs(pkg.character.sockets, pkg.boneNaming ?? 'default')
       );
+      if (pkg.character.rig?.groups && engineRef.current) {
+        try {
+          engineRef.current.setRigGroups(pkg.character.rig.groups);
+        } catch {
+          // Loaded project groups may belong to a different skeleton mesh until GLB is loaded
+        }
+      }
       setImportReport({ errors: [], warnings: res.warnings });
       setStatusNotice(`Đã nhập thành công gói v2 (${file.name}).`);
     } catch (err) {
@@ -1033,7 +1188,12 @@ export function App() {
           modelRef: file.name,
           normalize: { scale: metrics.normalizeScale, offset: metrics.normalizeOffset },
           rig: info.rigValid
-            ? { boneCount: info.boneNames.length, boneMapHash: boneHash, template: 'imported' }
+            ? {
+                boneCount: info.boneNames.length,
+                boneMapHash: boneHash,
+                template: 'imported',
+                groups: engine.getRigGroups(),
+              }
             : null,
           hitbox: metrics.capsule,
           sockets: importedSockets,
@@ -1072,25 +1232,130 @@ export function App() {
     }
   };
 
-  // === PHASE R HANDLERS ===
-  const handleStageRawModel = async (file: File | 'sample') => {
+  // === PHASE R + P1 HANDLERS ===
+  const handleStageRawModel = async (file: File | 'sample' | 'mau_tho') => {
     const engine = engineRef.current;
     if (!engine) return;
     setRigError(null);
     setRigSummary(null);
     setWizardAwaitingConfirm(false);
+    setP35State((prev) => ({
+      ...prev,
+      busy: false,
+      progressText: null,
+      wizardActive: false,
+      wizardPausedReason: null,
+      skinResult: null,
+      skinMs: 0,
+      qualityReport: null,
+      poseThumbnails: {},
+      heatmapEnabled: false,
+      weightPaintEnabled: false,
+      paintUndoCount: 0,
+      paintRedoCount: 0,
+      cacheLoadedNote: null,
+    }));
+    const nextNormOpts: NormalizeOptions = {
+      targetHeightMeters: p1State.normalizeOptions.targetHeightMeters ?? 1.8,
+      extraRotateYDeg: 0,
+      flipFacing180: false,
+      userConfirmedOrientation: false,
+    };
+    setP1State((prev) => ({
+      ...prev,
+      busy: true,
+      progressText: 'Đang nạp và làm sạch mô hình (S0)...',
+      progressRatio: 0.15,
+      normalizeOptions: nextNormOpts,
+      capsuleOverrides: {},
+    }));
     try {
-      const report = await engine.stageModelForAutoRig(file);
+      const res = await engine.stageRawModelWithPipeline(file, nextNormOpts, (p) => {
+        setP1State((prev) => ({
+          ...prev,
+          busy: true,
+          progressText: p.message,
+          progressRatio: p.progress,
+        }));
+      });
+
+      if (!res.cleanResult.ok || !res.cleanResult.data || !res.report) {
+        setP1State((prev) => ({
+          ...prev,
+          busy: false,
+          progressText: null,
+          progressRatio: 1,
+          cleanResult: res.cleanResult,
+          normalizeResult: res.normalizeResult ?? null,
+          capsuleResult: res.capsuleResult ?? null,
+        }));
+        setRigError(res.cleanResult.errors.join(' ') || 'Không xử lý được mô hình.');
+        return;
+      }
+
+      // Check JSON-only localStorage cache by inputHash
+      const cached = loadPipelineProfileCache(res.cleanResult.data.inputHash);
+      let activeNormResult = res.normalizeResult;
+      let activeCapResult = res.capsuleResult;
+      let appliedNormOpts = nextNormOpts;
+      let appliedCapOv: CapsuleOverrides = {};
+      if (cached) {
+        appliedNormOpts = { ...nextNormOpts, ...cached.normalizeOptions };
+        appliedCapOv = cached.capsuleOverrides ?? {};
+        const re = await engine.reorientPipelineS1(appliedNormOpts, appliedCapOv);
+        if (re.normalizeResult) activeNormResult = re.normalizeResult;
+        if (re.capsuleResult) activeCapResult = re.capsuleResult;
+        setP35State((prev) => ({
+          ...prev,
+          skinOptions: {
+            hardness: cached.skinOptions.hardness ?? 3,
+            smoothIterations: cached.skinOptions.smoothIterations ?? 3,
+          },
+          cacheLoadedNote: 'Đã nạp cấu hình từ bộ nhớ trình duyệt (JSON).',
+        }));
+        setStatusNotice('Đã nạp cấu hình từ bộ nhớ trình duyệt (JSON).');
+      }
+
+      setP1State((prev) => ({
+        ...prev,
+        busy: false,
+        progressText: null,
+        progressRatio: 1,
+        cleanResult: res.cleanResult,
+        normalizeResult: activeNormResult ?? null,
+        capsuleResult: activeCapResult ?? null,
+        normalizeOptions: appliedNormOpts,
+        capsuleOverrides: appliedCapOv,
+      }));
+
+      const cap = activeCapResult?.data?.capsule;
+      const analysis = activeCapResult?.data?.analysis;
+      if (analysis?.proportion === 'chibi') {
+        setRigTemplateId('chibi');
+      } else {
+        setRigTemplateId('humanoid');
+      }
+
       const metrics = engine.getCharacterMetrics();
+      const hitbox = cap
+        ? { radius: cap.radius, halfSegment: cap.halfSegment, center: cap.center }
+        : metrics.capsule;
+
       setProject((prev) => ({
         ...prev,
         character: {
           ...prev.character,
-          name: report.modelName,
-          modelRef: file === 'sample' ? 'Unrigged_Knight_Mesh.glb' : file.name,
+          name: res.report!.modelName,
+          modelRef:
+            file === 'sample'
+              ? 'Unrigged_Knight_Mesh.glb'
+              : file === 'mau_tho'
+                ? 'mau_tho.glb'
+                : file.name,
           normalize: { scale: metrics.normalizeScale, offset: metrics.normalizeOffset },
           rig: null,
-          hitbox: metrics.capsule,
+          rigGrade: undefined,
+          hitbox,
           sockets: [],
           status: 'raw',
         },
@@ -1101,12 +1366,48 @@ export function App() {
       setPlayback((prev) => ({ ...prev, isPlaying: false }));
       setActiveStep('character');
       setInspectorOpen(true);
-      setRigAnalysis(report);
+      setRigAnalysis(res.report);
       setRigStep('LoadModel');
+
+      // Run Phase 2 (S2 Full -> S4 Landmarks -> S5 SkeletonFit) automatically
+      if (activeNormResult?.ok && activeCapResult?.ok) {
+        const cachedOverrides = cached?.landmarkOverrides ?? {};
+        const cachedArms = cached?.armsConfirmed ?? false;
+        setP2State((prev) => ({
+          ...prev,
+          busy: true,
+          landmarkOverrides: cachedOverrides,
+          armsConfirmed: cachedArms,
+          selectedLandmark: null,
+        }));
+        const p2Res = await engine.runPhase2Pipeline(
+          cached
+            ? { overrides: cachedOverrides, armsConfirmed: cachedArms, mirrorEnforce: true }
+            : { resetEdits: true }
+        );
+        setP2State((prev) => ({
+          ...prev,
+          busy: false,
+          analysisResult: p2Res.analysisResult,
+          landmarksResult: p2Res.landmarksResult ?? null,
+          skeletonFitResult: p2Res.skeletonFitResult ?? null,
+        }));
+        if (p2Res.analysisResult.data?.proportion === 'chibi') {
+          setRigTemplateId('chibi');
+        }
+      }
     } catch (err) {
       engine.cancelStagedAutoRig();
       const hasRig = engine.hasValidRig();
       const restoredSockets = hasRig ? socketDefsToSockets(engine.sockets.exportSocketDefs()) : [];
+      setP1State((prev) => ({ ...prev, busy: false, progressText: null, progressRatio: 0 }));
+      setP2State((prev) => ({
+        ...prev,
+        busy: false,
+        analysisResult: null,
+        landmarksResult: null,
+        skeletonFitResult: null,
+      }));
       setProject((prev) => ({
         ...prev,
         character: {
@@ -1121,16 +1422,667 @@ export function App() {
     }
   };
 
+  const handleUpdatePipelineNormalize = async (patch: Partial<NormalizeOptions>) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const nextOpts = { ...p1State.normalizeOptions, ...patch };
+    setP1State((prev) => ({
+      ...prev,
+      busy: true,
+      progressText: 'Đang chuẩn hoá lại kích thước & hướng (S1)...',
+      progressRatio: 0.4,
+      normalizeOptions: nextOpts,
+    }));
+    try {
+      const res = await engine.reorientPipelineS1(nextOpts, p1State.capsuleOverrides);
+      const cap = res.capsuleResult?.data?.capsule;
+      setP1State((prev) => ({
+        ...prev,
+        busy: false,
+        progressText: null,
+        progressRatio: 1,
+        normalizeResult: res.normalizeResult ?? prev.normalizeResult,
+        capsuleResult: res.capsuleResult ?? prev.capsuleResult,
+      }));
+      if (cap) {
+        setProject((prev) => ({
+          ...prev,
+          character: {
+            ...prev.character,
+            hitbox: { radius: cap.radius, halfSegment: cap.halfSegment, center: cap.center },
+          },
+        }));
+      }
+      if (res.normalizeResult?.ok && res.capsuleResult?.ok) {
+        setP2State((prev) => ({ ...prev, busy: true, landmarkOverrides: {}, armsConfirmed: false }));
+        const p2Res = await engine.runPhase2Pipeline({ resetEdits: true });
+        setP2State((prev) => ({
+          ...prev,
+          busy: false,
+          analysisResult: p2Res.analysisResult,
+          landmarksResult: p2Res.landmarksResult ?? null,
+          skeletonFitResult: p2Res.skeletonFitResult ?? null,
+        }));
+      }
+    } catch (err) {
+      setP1State((prev) => ({ ...prev, busy: false, progressText: null }));
+      setP2State((prev) => ({ ...prev, busy: false }));
+      setRigError(`Lỗi chuẩn hoá S1: ${(err as Error).message}`);
+    }
+  };
+
+  const handleUpdatePipelineCapsule = async (overrides: CapsuleOverrides) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setP1State((prev) => ({ ...prev, capsuleOverrides: overrides }));
+    try {
+      const res = await engine.refitPipelineCapsule(overrides);
+      if (res.ok && res.data) {
+        const cap = res.data.capsule;
+        setP1State((prev) => ({ ...prev, capsuleResult: res }));
+        setProject((prev) => ({
+          ...prev,
+          character: {
+            ...prev.character,
+            hitbox: { radius: cap.radius, halfSegment: cap.halfSegment, center: cap.center },
+          },
+        }));
+      }
+    } catch (err) {
+      setRigError(`Lỗi cập nhật capsule: ${(err as Error).message}`);
+    }
+  };
+
+  const handleRunPhase2Pipeline = async (resetEdits = false) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setRigError(null);
+    setP2State((prev) => ({
+      ...prev,
+      busy: true,
+      ...(resetEdits ? { landmarkOverrides: {}, armsConfirmed: false, selectedLandmark: null } : {}),
+    }));
+    try {
+      const p2Res = await engine.runPhase2Pipeline(
+        resetEdits
+          ? { resetEdits: true, mirrorEnforce: p2State.mirrorLandmarks }
+          : {
+              overrides: p2State.landmarkOverrides,
+              armsConfirmed: p2State.armsConfirmed,
+              mirrorEnforce: p2State.mirrorLandmarks,
+            }
+      );
+      setP2State((prev) => ({
+        ...prev,
+        busy: false,
+        analysisResult: p2Res.analysisResult,
+        landmarksResult: p2Res.landmarksResult ?? null,
+        skeletonFitResult: p2Res.skeletonFitResult ?? null,
+      }));
+    } catch (err) {
+      setP2State((prev) => ({ ...prev, busy: false }));
+      setRigError(`Lỗi Phase 2: ${(err as Error).message}`);
+    }
+  };
+
+  const handleRebuildFromLandmarks = async () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setRigError(null);
+    setP2State((prev) => ({ ...prev, busy: true }));
+    try {
+      const res = await engine.rebuildSkeletonFromLandmarks(p2State.landmarkOverrides, {
+        armsConfirmed: p2State.armsConfirmed,
+        mirrorEnforce: p2State.mirrorLandmarks,
+      });
+      setP2State((prev) => ({
+        ...prev,
+        busy: false,
+        landmarksResult: res.landmarksResult,
+        skeletonFitResult: res.skeletonFitResult,
+      }));
+    } catch (err) {
+      setP2State((prev) => ({ ...prev, busy: false }));
+      setRigError(`Lỗi dựng lại từ landmark: ${(err as Error).message}`);
+    }
+  };
+
+  const handleConfirmArmsDown = async () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setP2State((prev) => ({ ...prev, busy: true, armsConfirmed: true }));
+    try {
+      const res = await engine.rebuildSkeletonFromLandmarks(p2State.landmarkOverrides, {
+        armsConfirmed: true,
+        mirrorEnforce: p2State.mirrorLandmarks,
+      });
+      setP2State((prev) => ({
+        ...prev,
+        busy: false,
+        armsConfirmed: true,
+        landmarksResult: res.landmarksResult,
+        skeletonFitResult: res.skeletonFitResult,
+      }));
+      setStatusNotice('Đã xác nhận các mốc tay (shoulder/elbow/wrist).');
+    } catch (err) {
+      setP2State((prev) => ({ ...prev, busy: false }));
+      setRigError(`Lỗi xác nhận tay: ${(err as Error).message}`);
+    }
+  };
+
+  const handleEditLandmarkCoord = (name: LandmarkName, pos: [number, number, number]) => {
+    const engine = engineRef.current;
+    const symX = p2State.landmarksResult?.data?.symmetryPlaneX ?? 0;
+    const pairName: LandmarkName | null = name.endsWith('_l')
+      ? (`${name.slice(0, -2)}_r` as LandmarkName)
+      : name.endsWith('_r')
+        ? (`${name.slice(0, -2)}_l` as LandmarkName)
+        : null;
+    const mirrorPos: [number, number, number] = [Number((2 * symX - pos[0]).toFixed(4)), pos[1], pos[2]];
+
+    const nextOverrides = {
+      ...p2State.landmarkOverrides,
+      [name]: { pos, userEdited: true },
+      ...(p2State.mirrorLandmarks && pairName
+        ? { [pairName]: { pos: mirrorPos, userEdited: true } }
+        : {}),
+    };
+
+    setP2State((prev) => {
+      const lmData = prev.landmarksResult?.data;
+      return {
+        ...prev,
+        landmarkOverrides: nextOverrides,
+        landmarksResult:
+          lmData && prev.landmarksResult
+            ? {
+                ...prev.landmarksResult,
+                data: {
+                  ...lmData,
+                  points: {
+                    ...lmData.points,
+                    [name]: { pos, confidence: 1, userEdited: true },
+                    ...(p2State.mirrorLandmarks && pairName
+                      ? { [pairName]: { pos: mirrorPos, confidence: 1, userEdited: true } }
+                      : {}),
+                  },
+                },
+              }
+            : prev.landmarksResult,
+      };
+    });
+
+    if (engine) {
+      void engine.rebuildSkeletonFromLandmarks(nextOverrides, {
+        armsConfirmed: p2State.armsConfirmed,
+        mirrorEnforce: p2State.mirrorLandmarks,
+      }).then((res) => {
+        setP2State((prev) => ({
+          ...prev,
+          landmarksResult: res.landmarksResult,
+          skeletonFitResult: res.skeletonFitResult,
+        }));
+      });
+    }
+  };
+
+  const handleTogglePhase2Options = (patch: {
+    editLandmarksEnabled?: boolean;
+    mirrorLandmarks?: boolean;
+    showLandmarks?: boolean;
+    showSkeleton?: boolean;
+    selectedLandmark?: LandmarkName | null;
+  }) => {
+    setP2State((prev) => ({ ...prev, ...patch }));
+    engineRef.current?.setPhase2OverlayOptions(patch);
+  };
+
+  const handleOpenRigEditorFromPipeline = () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    try {
+      const { boneCount } = engine.openRigEditorFromPipelineSkeleton();
+      setRigStep('EditSkeleton');
+      setP2State((prev) => ({
+        ...prev,
+        editLandmarksEnabled: false,
+        showSkeleton: false,
+      }));
+      setStatusNotice(`Đã mở Rig Editor với ${boneCount} xương từ S5 Skeleton Fit.`);
+    } catch (err) {
+      setRigError(`Không mở được Rig Editor: ${(err as Error).message}`);
+    }
+  };
+
+  // === PHASE P3-P5 HANDLERS: SKINNING, DOCTOR, WEIGHT PAINT, WIZARD, S8 ===
+  const handleRunPhase3Skinning = async (optsOverride?: SkinOptions) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const opts: SkinOptions = {
+      hardness: optsOverride?.hardness ?? p35State.skinOptions.hardness,
+      smoothIterations: optsOverride?.smoothIterations ?? p35State.skinOptions.smoothIterations,
+      voxelResolution: optsOverride?.voxelResolution ?? 44,
+    };
+    setRigError(null);
+    setP35State((prev) => ({
+      ...prev,
+      busy: true,
+      progressText: 'Đang chạy Auto Skin (S6) & Quality Doctor (S7)...',
+      skinOptions: {
+        hardness: opts.hardness ?? 3,
+        smoothIterations: opts.smoothIterations ?? 3,
+      },
+    }));
+    try {
+      const t0 = performance.now();
+      const res = await engine.runPhase3Skinning(opts, (p) => {
+        setP35State((prev) => ({
+          ...prev,
+          busy: true,
+          progressText: p.message,
+        }));
+      });
+      const skinMs = performance.now() - t0;
+
+      let thumbs = p35State.poseThumbnails;
+      try {
+        thumbs = engine.renderPoseThumbnails();
+      } catch {
+        // Keep empty thumbnails if software WebGL readback is unavailable
+      }
+
+      const metrics = engine.getCharacterMetrics();
+      const boneHash = computeBoneMapHash(res.boneNames);
+      const nextSockets = socketDefsToSockets(engine.sockets.exportSocketDefs());
+      const newClips = res.clips.map((c) =>
+        threeClipToAnimClip(c, projectRef.current.character.id, boneHash, 'imported')
+      );
+
+      setBoneNames(res.boneNames);
+      setBoneHierarchy(engine.getBoneHierarchy());
+      setSelectedExportClips(newClips.map((c) => c.name));
+      setHasPropWarning(engine.sockets.getHasPropWarning());
+      setSocketWarning(engine.sockets.getWarningMessage());
+      setRigStep('BindPose');
+      setRigSummary({
+        boneCount: res.boneNames.length,
+        skinnedMeshCount: 1,
+        softSkinnedMeshCount: 1,
+        rigidMeshCount: res.skinResult.rigidPartBindings.length,
+        unskinnedMeshNames: [],
+        skeletonType: 'human',
+        valid: res.qualityReport.grade !== 'Fail',
+        dominantVertexCounts: {},
+        blockingIssues: res.qualityReport.grade === 'Fail' ? [res.qualityReport.summaryMessage] : [],
+        warnings:
+          res.qualityReport.grade === 'B' || res.qualityReport.grade === 'C'
+            ? [res.qualityReport.summaryMessage]
+            : [],
+      });
+
+      setProject((prev) => {
+        const applied = applyRigChangeToProject(prev, {
+          characterName: res.characterName,
+          rig: {
+            boneCount: res.boneNames.length,
+            boneMapHash: boneHash,
+            template: p2State.landmarksResult?.data?.proportion ?? 'humanoid',
+            groups: engine.getRigGroups(),
+          },
+          rigGrade: res.qualityReport.grade,
+          sockets: nextSockets,
+          hitbox: metrics.capsule,
+          newClips,
+        });
+        return {
+          ...applied,
+          character: {
+            ...applied.character,
+            rigGrade: res.qualityReport.grade,
+            status: res.qualityReport.grade === 'Fail' ? 'raw' : 'ready',
+          },
+          animator: buildSampleAnimator(applied.character.id, applied.clips),
+        };
+      });
+
+      setAuthoredClip(
+        createAuthoredClipFromBindPose('Custom_Slash_1', 60, engine.poseController.getBindPose())
+      );
+      animUndoRef.current.clear();
+
+      setP35State((prev) => ({
+        ...prev,
+        busy: false,
+        progressText: null,
+        wizardActive: false,
+        wizardPausedReason: null,
+        skinResult: res.skinResult,
+        skinMs,
+        qualityReport: res.qualityReport,
+        poseThumbnails: thumbs,
+        paintUndoCount: 0,
+        paintRedoCount: 0,
+      }));
+      setP1State((prev) => ({
+        ...prev,
+        showCapsule: false,
+        showFacingArrow: false,
+      }));
+      setP2State((prev) => ({
+        ...prev,
+        editLandmarksEnabled: false,
+        showSkeleton: false,
+        showLandmarks: false,
+      }));
+
+      const arts = engine.getPipelineArtifacts();
+      if (arts.normalizedMesh?.inputHash && arts.capsuleFit) {
+        savePipelineProfileCache({
+          inputHash: arts.normalizedMesh.inputHash,
+          modelName: res.characterName,
+          normalizeOptions: p1State.normalizeOptions,
+          capsuleOverrides: p1State.capsuleOverrides,
+          landmarkOverrides: p2State.landmarkOverrides,
+          armsConfirmed: p2State.armsConfirmed,
+          skinOptions: {
+            hardness: opts.hardness ?? 3,
+            smoothIterations: opts.smoothIterations ?? 3,
+          },
+          grade: res.qualityReport.grade,
+          profileSummary: {
+            characterName: res.characterName,
+            heightMeters: arts.normalizedMesh.heightMeters,
+            capsule: {
+              radius: arts.capsuleFit.radius,
+              height: arts.capsuleFit.height,
+              offsetY: arts.capsuleFit.offsetY,
+              halfSegment: arts.capsuleFit.halfSegment,
+              center: [...arts.capsuleFit.center],
+              containedRatio: arts.capsuleFit.containedRatio,
+              oversizeRatio: arts.capsuleFit.oversizeRatio,
+            },
+            skin: {
+              hardness: res.skinResult.hardnessUsed,
+              smoothIterations: res.skinResult.smoothIterationsUsed,
+              voxelResolution: Math.max(...res.skinResult.voxelDims),
+              vertexCount: res.skinResult.vertexCount,
+            },
+            grade: res.qualityReport.grade,
+          },
+        });
+      }
+
+      setStatusNotice(
+        `S6 Skinning + S7 Quality Doctor hoàn tất: Hạng ${res.qualityReport.grade} (${Math.round(skinMs)}ms).`
+      );
+    } catch (err) {
+      setP35State((prev) => ({ ...prev, busy: false, progressText: null, wizardActive: false }));
+      setRigError(`Lỗi S6/S7 Skinning: ${(err as Error).message}`);
+    }
+  };
+
+  const handleStartOneClickWizard = async () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setRigError(null);
+    setP35State((prev) => ({ ...prev, wizardActive: true, wizardPausedReason: null }));
+
+    const arts = engine.getPipelineArtifacts();
+    if (!arts.normalizedMesh) {
+      setRigError('Cần nạp mô hình trước khi chạy Dựng nhân vật.');
+      setP35State((prev) => ({ ...prev, wizardActive: false }));
+      return;
+    }
+
+    if (arts.normalizedMesh.needsOrientationConfirm && !arts.normalizedMesh.orientationConfirmed) {
+      setP35State((prev) => ({ ...prev, wizardPausedReason: 'orientation' }));
+      setStatusNotice('Wizard tạm dừng tại S1: kiểm tra hướng mặt (+Z) rồi nhấn Xác nhận.');
+      return;
+    }
+
+    let lm = arts.landmarks;
+    let fit = arts.skeletonFit;
+    if (!lm || !fit) {
+      setP2State((prev) => ({ ...prev, busy: true }));
+      const p2Res = await engine.runPhase2Pipeline({
+        overrides: p2State.landmarkOverrides,
+        armsConfirmed: p2State.armsConfirmed,
+        mirrorEnforce: p2State.mirrorLandmarks,
+      });
+      setP2State((prev) => ({
+        ...prev,
+        busy: false,
+        analysisResult: p2Res.analysisResult,
+        landmarksResult: p2Res.landmarksResult ?? null,
+        skeletonFitResult: p2Res.skeletonFitResult ?? null,
+      }));
+      lm = p2Res.landmarksResult?.data ?? null;
+      fit = p2Res.skeletonFitResult?.data ?? null;
+    }
+
+    if (!lm || !fit) {
+      setRigError('Không thể tự động đặt khớp xương (S4/S5).');
+      setP35State((prev) => ({ ...prev, wizardActive: false }));
+      return;
+    }
+
+    if (lm.needsArmsConfirmation && !lm.armsConfirmed) {
+      setP35State((prev) => ({ ...prev, wizardPausedReason: 'arms_down' }));
+      setStatusNotice('Wizard tạm dừng tại S4: phát hiện arms_down — xác nhận các mốc tay để tiếp tục.');
+      return;
+    }
+
+    const hasLowConf = Object.values(lm.points).some((pt) => pt.confidence < 0.7 && !pt.userEdited);
+    if (hasLowConf && !p2State.armsConfirmed) {
+      setP35State((prev) => ({ ...prev, wizardPausedReason: 'low_confidence' }));
+      setStatusNotice('Wizard tạm dừng tại S4: có mốc khớp độ tin cậy < 70%.');
+      return;
+    }
+
+    await handleRunPhase3Skinning(p35State.skinOptions);
+  };
+
+  const handleResumeWizardAfterConfirm = async () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const reason = p35State.wizardPausedReason;
+    if (reason === 'orientation') {
+      await handleUpdatePipelineNormalize({ userConfirmedOrientation: true });
+      const arts = engine.getPipelineArtifacts();
+      if (arts.landmarks?.needsArmsConfirmation && !arts.landmarks.armsConfirmed) {
+        setP35State((prev) => ({ ...prev, wizardPausedReason: 'arms_down' }));
+        return;
+      }
+    } else if (reason === 'arms_down' || reason === 'low_confidence') {
+      setP2State((prev) => ({ ...prev, busy: true, armsConfirmed: true }));
+      const res = await engine.rebuildSkeletonFromLandmarks(p2State.landmarkOverrides, {
+        armsConfirmed: true,
+        mirrorEnforce: p2State.mirrorLandmarks,
+      });
+      setP2State((prev) => ({
+        ...prev,
+        busy: false,
+        armsConfirmed: true,
+        landmarksResult: res.landmarksResult,
+        skeletonFitResult: res.skeletonFitResult,
+      }));
+    }
+    setP35State((prev) => ({ ...prev, wizardPausedReason: null }));
+    await handleRunPhase3Skinning(p35State.skinOptions);
+  };
+
+  const handleToggleSkinHeatmap = (enabled: boolean, boneName?: string) => {
+    const targetBone = boneName ?? p35State.heatmapBone ?? 'upper_arm_l';
+    engineRef.current?.applySkinHeatmap(enabled ? targetBone : null);
+    setP35State((prev) => ({
+      ...prev,
+      heatmapEnabled: enabled,
+      heatmapBone: targetBone,
+    }));
+  };
+
+  const handleUpdateWeightPaint = (
+    patch: Partial<{
+      enabled: boolean;
+      tool: WeightPaintTool;
+      boneName: string;
+      radius: number;
+      strength: number;
+      mirrorX: boolean;
+    }>
+  ) => {
+    const engine = engineRef.current;
+    const nextBone = patch.boneName ?? p35State.paintBone;
+    if (patch.enabled === true) {
+      handleTogglePhase2Options({ editLandmarksEnabled: false });
+      engine?.applySkinHeatmap(nextBone);
+    }
+    engine?.setWeightPaintOptions(patch);
+    setP35State((prev) => ({
+      ...prev,
+      ...(patch.enabled !== undefined ? { weightPaintEnabled: patch.enabled } : {}),
+      ...(patch.tool !== undefined ? { paintTool: patch.tool } : {}),
+      ...(patch.boneName !== undefined ? { paintBone: patch.boneName, heatmapBone: patch.boneName } : {}),
+      ...(patch.radius !== undefined ? { paintRadius: patch.radius } : {}),
+      ...(patch.strength !== undefined ? { paintStrength: patch.strength } : {}),
+      ...(patch.mirrorX !== undefined ? { paintMirrorX: patch.mirrorX } : {}),
+      ...(patch.enabled === true ? { heatmapEnabled: true, heatmapBone: nextBone } : {}),
+    }));
+  };
+
+  const handleUndoWeightPaint = () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.undoWeightPaint();
+  };
+
+  const handleRedoWeightPaint = () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.redoWeightPaint();
+  };
+
+  const handleAutoFixDoctor = async () => {
+    const doc = p35State.qualityReport;
+    if (!doc) return;
+    const hasOrientIssue = doc.checks.some((c) => c.id === 'orientation' && c.status !== 'PASS');
+    if (hasOrientIssue) {
+      await handleUpdatePipelineNormalize({ userConfirmedOrientation: true });
+    }
+    const nextHardness = Math.min(5, (p35State.skinOptions.hardness ?? 3) + 1);
+    const nextSmooth = Math.max(1, (p35State.skinOptions.smoothIterations ?? 3) - 1);
+    setP35State((prev) => ({
+      ...prev,
+      skinOptions: { hardness: nextHardness, smoothIterations: nextSmooth },
+    }));
+    await handleRunPhase3Skinning({ hardness: nextHardness, smoothIterations: nextSmooth });
+  };
+
+  const handleManualFixAction = (
+    action: 'auto_reskin' | 'edit_landmarks' | 'confirm_orientation' | 'edit_weights'
+  ) => {
+    if (action === 'auto_reskin') {
+      void handleAutoFixDoctor();
+    } else if (action === 'confirm_orientation') {
+      void handleUpdatePipelineNormalize({ userConfirmedOrientation: true });
+    } else if (action === 'edit_landmarks') {
+      handleUpdateWeightPaint({ enabled: false });
+      handleTogglePhase2Options({ editLandmarksEnabled: true, showLandmarks: true });
+      setStatusNotice('Đã bật chế độ kéo khớp Landmark trên cảnh 3D.');
+    } else if (action === 'edit_weights') {
+      handleUpdateWeightPaint({ enabled: true });
+      setStatusNotice('Đã bật cọ Weight Paint. Kéo chuột trái lên mesh 3D để sửa trọng số.');
+    }
+  };
+
+  const handleExportS8Package = async (allowFailOverride: boolean) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (p35State.qualityReport?.grade === 'Fail' && !allowFailOverride) {
+      setStatusNotice('Rig đang ở Hạng Fail — đánh dấu xác nhận ghi đè để xuất.');
+      return;
+    }
+    try {
+      const pkg = await engine.exportS8Package();
+      const baseName = (pkg.profile.characterName || 'character').replace(/[^a-zA-Z0-9_-]+/g, '_');
+      triggerDownload(new Blob([pkg.glbBuffer], { type: 'model/gltf-binary' }), `${baseName}.glb`);
+      triggerDownload(new Blob([pkg.profileJson], { type: 'application/json' }), `${baseName}.profile.json`);
+      setStatusNotice(`Đã xuất gói S8: ${baseName}.glb + ${baseName}.profile.json (Hạng ${pkg.profile.grade}).`);
+    } catch (err) {
+      setRigError(`Lỗi xuất gói S8: ${(err as Error).message}`);
+    }
+  };
+
+  const handleImportS8Package = async (glbFile: File, profileFile?: File | null) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setRigError(null);
+    try {
+      const res = await engine.importS8Package(glbFile, profileFile);
+      const metrics = engine.getCharacterMetrics();
+      const boneHash = computeBoneMapHash(res.boneNames);
+      const nextSockets = socketDefsToSockets(engine.sockets.exportSocketDefs());
+      const newClips = res.clips.map((c) =>
+        threeClipToAnimClip(c, projectRef.current.character.id, boneHash, 'imported')
+      );
+      setBoneNames(res.boneNames);
+      setBoneHierarchy(engine.getBoneHierarchy());
+      setSelectedExportClips(newClips.map((c) => c.name));
+      setHasPropWarning(engine.sockets.getHasPropWarning());
+      setSocketWarning(engine.sockets.getWarningMessage());
+
+      setProject((prev) => {
+        const applied = applyRigChangeToProject(prev, {
+          characterName: res.profile.characterName,
+          rig: {
+            boneCount: res.boneNames.length,
+            boneMapHash: boneHash,
+            template: 's8_imported',
+            groups: engine.getRigGroups(),
+          },
+          rigGrade: res.profile.grade,
+          sockets: nextSockets,
+          hitbox: metrics.capsule,
+          newClips,
+        });
+        return {
+          ...applied,
+          character: {
+            ...applied.character,
+            rigGrade: res.profile.grade,
+            status: res.profile.grade === 'Fail' ? 'raw' : 'ready',
+          },
+          animator: buildSampleAnimator(applied.character.id, applied.clips),
+        };
+      });
+
+      setStatusNotice(
+        `Đã nhập gói S8 "${res.profile.characterName}" (${res.boneNames.length} xương, ${res.socketNames.length} sockets, Hạng ${res.profile.grade}).`
+      );
+    } catch (err) {
+      setRigError(`Không thể nhập gói S8: ${(err as Error).message}`);
+    }
+  };
+
+  const handleRerunPipelineStage = (stage: 'S1' | 'S2' | 'S6') => {
+    if (stage === 'S1') void handleUpdatePipelineNormalize({});
+    else if (stage === 'S2') void handleRunPhase2Pipeline(false);
+    else void handleRunPhase3Skinning(p35State.skinOptions);
+  };
+
   const finalizeAutoRig = (useExistingSkeleton = false) => {
     const engine = engineRef.current;
     if (!engine) return;
     try {
       setRigStep('WeightSkin');
-      const res = engine.executeAutoRig(rigSkeletonType, useExistingSkeleton, {
-        templateId: rigTemplateId,
-        extras: rigExtras,
-        headStiffness: rigHeadStiffness,
-      });
+      const res =
+        useExistingSkeleton && p1State.cleanResult?.data?.existingSkeletonRoot
+          ? engine.useExistingSkeletonFromPipeline()
+          : engine.executeAutoRig(rigSkeletonType, useExistingSkeleton, {
+              templateId: rigTemplateId,
+              extras: rigExtras,
+              headStiffness: rigHeadStiffness,
+            });
       if (!res.summary.valid) {
         throw new Error(res.summary.blockingIssues?.join(' ') || 'Kiểm tra chất lượng rig thất bại.');
       }
@@ -1157,6 +2109,7 @@ export function App() {
             boneCount: res.summary.boneCount,
             boneMapHash: boneHash,
             template: useExistingSkeleton ? 'existing' : rigTemplateId,
+            groups: engine.getRigGroups(),
           },
           sockets: nextSockets,
           hitbox: metrics.capsule,
@@ -1889,7 +2842,13 @@ export function App() {
           )}
 
           {statusNotice && !inPlaytest && (
-            <div className="absolute top-3 left-3 z-10 flex items-center gap-3 px-3 py-1.5 rounded bg-[#12151c]/95 border border-slate-700/80 text-xs text-slate-200 max-w-[460px]">
+            <div
+              className={`absolute ${
+                activeStep === 'animation' && animManualComposerOpen
+                  ? 'top-12 left-64 z-20'
+                  : 'top-3 left-3 z-10'
+              } flex items-center gap-3 px-3 py-1.5 rounded bg-[#12151c]/95 border border-slate-700/80 text-xs text-slate-200 max-w-[460px]`}
+            >
               <span>{statusNotice}</span>
               <button
                 type="button"
@@ -1901,9 +2860,12 @@ export function App() {
             </div>
           )}
 
-          {!modelRigValid && !inPlaytest && (
-            <div className="absolute top-14 left-3 z-10 max-w-[380px] flex items-center gap-3 px-3 py-2 rounded bg-amber-950/90 border border-amber-700/70 text-xs text-amber-100">
-              <span>Cần rig trước khi tạo animation. Hãy chạy Auto-Rig hoặc dùng skeleton có sẵn.</span>
+          {(!modelRigValid || (activeStep !== 'character' && !gates[activeStep].unlocked)) && !inPlaytest && (
+            <div className="absolute top-14 left-3 z-10 max-w-[420px] flex items-center gap-3 px-3 py-2 rounded bg-amber-950/90 border border-amber-700/70 text-xs text-amber-100">
+              <span>
+                Chưa có rig hợp lệ — hoàn tất Auto-Rig trước khi mở tab này.
+                {project.character.rigGrade === 'Fail' ? ' (Rig hiện đang ở Hạng Fail)' : ''}
+              </span>
               <button
                 type="button"
                 onClick={() => {
@@ -2057,6 +3019,7 @@ export function App() {
                 <AiAnimPanel
                   skeleton={engineRef.current?.getSkeleton() ?? null}
                   skeletonType={engineRef.current?.getSkeletonType() ?? 'human'}
+                  rigGroups={project.character.rig?.groups ?? engineRef.current?.getRigGroups() ?? []}
                   bindPose={engineRef.current?.poseController.getBindPose() ?? {}}
                   libraryClips={engineRef.current?.getClips() ?? []}
                   animationSkills={animationSkills}
@@ -2197,8 +3160,24 @@ export function App() {
             onRigStructureChanged={() => {
               const engine = engineRef.current;
               if (!engine) return;
+              const nextBoneNames = engine.getBoneNames();
+              const nextGroups = engine.getRigGroups();
               setBoneHierarchy(engine.getBoneHierarchy());
-              setBoneNames(engine.getBoneNames());
+              setBoneNames(nextBoneNames);
+              setProject((prev) => ({
+                ...prev,
+                character: {
+                  ...prev.character,
+                  rig: prev.character.rig
+                    ? {
+                        ...prev.character.rig,
+                        boneCount: nextBoneNames.length,
+                        boneMapHash: computeBoneMapHash(nextBoneNames),
+                        groups: nextGroups,
+                      }
+                    : prev.character.rig,
+                },
+              }));
             }}
             characterStatus={project.character.status}
             characterHitbox={project.character.hitbox}
@@ -2222,12 +3201,97 @@ export function App() {
             onToggleGuidedWizard={setGuidedWizardMode}
             onImportRawModel={(f) => handleStageRawModel(f)}
             onLoadSampleUnrigged={() => handleStageRawModel('sample')}
+            onLoadMauThoRaw={() => handleStageRawModel('mau_tho')}
+            p1State={p1State}
+            onCancelPipelineWork={() => {
+              engineRef.current?.cancelPipelineWork();
+              setP1State((prev) => ({ ...prev, busy: false, progressText: 'Đã huỷ.' }));
+            }}
+            onUpdatePipelineNormalize={(patch) => void handleUpdatePipelineNormalize(patch)}
+            onConfirmPipelineOrientation={() =>
+              void handleUpdatePipelineNormalize({ userConfirmedOrientation: true })
+            }
+            onUpdatePipelineCapsule={(ov) => void handleUpdatePipelineCapsule(ov)}
+            onRefitPipelineCapsule={() => void handleUpdatePipelineCapsule({})}
+            onTogglePipelineOverlay={(patch) => {
+              setP1State((prev) => ({ ...prev, ...patch }));
+              engineRef.current?.setPipelineOverlayOptions(patch);
+            }}
+            onRebuildRigInstead={() => {
+              setStatusNotice('Đã chọn dựng lại skeleton mới từ mẫu sạch (không dùng rig cũ).');
+              handleStartAutoRig();
+            }}
+            p2State={p2State}
+            onRunPhase2={() => void handleRunPhase2Pipeline(false)}
+            onRebuildFromLandmarks={() => void handleRebuildFromLandmarks()}
+            onResetLandmarks={() => void handleRunPhase2Pipeline(true)}
+            onConfirmArmsDown={() => void handleConfirmArmsDown()}
+            onSelectLandmark={(name) => handleTogglePhase2Options({ selectedLandmark: name })}
+            onEditLandmarkCoord={handleEditLandmarkCoord}
+            onTogglePhase2Options={handleTogglePhase2Options}
+            onOpenRigEditorFromPipeline={handleOpenRigEditorFromPipeline}
+            p35State={p35State}
+            onStartOneClickWizard={() => void handleStartOneClickWizard()}
+            onResumeWizardAfterConfirm={() => void handleResumeWizardAfterConfirm()}
+            onRunPhase3Skinning={(opts) => void handleRunPhase3Skinning(opts)}
+            onUpdateSkinOptions={(patch) =>
+              setP35State((prev) => ({
+                ...prev,
+                skinOptions: { ...prev.skinOptions, ...patch },
+              }))
+            }
+            onToggleSkinHeatmap={handleToggleSkinHeatmap}
+            onAutoFixDoctor={() => void handleAutoFixDoctor()}
+            onManualFixAction={handleManualFixAction}
+            onPlayProof3s={() => engineRef.current?.playProofAnimation()}
+            onUpdateWeightPaint={handleUpdateWeightPaint}
+            onUndoWeightPaint={handleUndoWeightPaint}
+            onRedoWeightPaint={handleRedoWeightPaint}
+            onExportS8Package={(allow) => void handleExportS8Package(allow)}
+            onImportS8Package={(glb, prof) => void handleImportS8Package(glb, prof)}
+            onRerunPipelineStage={handleRerunPipelineStage}
+            onNotify={(msg) => setStatusNotice(msg)}
             onStartAutoRig={handleStartAutoRig}
             onUseExistingSkeleton={() => finalizeAutoRig(true)}
             onContinueWizard={finalizeAutoRig}
             onCancelStaging={() => {
               const engine = engineRef.current;
               engine?.cancelStagedAutoRig();
+              setP1State((prev) => ({
+                ...prev,
+                busy: false,
+                progressText: null,
+                cleanResult: null,
+                normalizeResult: null,
+                capsuleResult: null,
+              }));
+              setP2State((prev) => ({
+                ...prev,
+                busy: false,
+                analysisResult: null,
+                landmarksResult: null,
+                skeletonFitResult: null,
+                landmarkOverrides: {},
+                armsConfirmed: false,
+                editLandmarksEnabled: false,
+                selectedLandmark: null,
+              }));
+              setP35State((prev) => ({
+                ...prev,
+                busy: false,
+                progressText: null,
+                wizardActive: false,
+                wizardPausedReason: null,
+                skinResult: null,
+                skinMs: 0,
+                qualityReport: null,
+                poseThumbnails: {},
+                heatmapEnabled: false,
+                weightPaintEnabled: false,
+                paintUndoCount: 0,
+                paintRedoCount: 0,
+                cacheLoadedNote: null,
+              }));
               const hasRig = engine?.hasValidRig() ?? false;
               const restoredSockets = hasRig
                 ? socketDefsToSockets(engine!.sockets.exportSocketDefs())
@@ -2521,6 +3585,7 @@ export function App() {
         open={exportModalOpen && !inPlaytest}
         onClose={() => setExportModalOpen(false)}
         modelRigValid={modelRigValid}
+        rigGrade={project.character.rigGrade}
         equippedProp={equippedProp}
         hasPropWarning={hasPropWarning}
         socketWarning={socketWarning}

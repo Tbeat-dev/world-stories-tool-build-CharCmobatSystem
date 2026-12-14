@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowDownToLine, Eye, GitBranch, Move3D, Rotate3D, RotateCcw, ScanLine, Trash2, Undo2, Redo2, Plus, Check } from 'lucide-react';
+import { ArrowDownToLine, Eye, GitBranch, Layers, Move3D, Rotate3D, RotateCcw, ScanLine, Sparkles, Trash2, Undo2, Redo2, Plus, Check } from 'lucide-react';
 import type { StudioEngine } from '../combat/StudioEngine';
 import type { RigVisibilityGroup } from '../rigging/RigEditorController';
+import type { RigGroup, RigGroupPhysics } from '../rigging/RigGroups';
 
 export interface RigBoneNode {
   name: string;
@@ -49,8 +50,14 @@ export const RigEditorPanel: React.FC<RigEditorPanelProps> = ({
   const [newBoneName, setNewBoneName] = useState('bone_extra');
   const [newBoneParent, setNewBoneParent] = useState('');
   const [message, setMessage] = useState<string | null>(null);
+  const [groupsOpen, setGroupsOpen] = useState(false);
+  const [groupTick, setGroupTick] = useState(0);
+  const [groupNameDrafts, setGroupNameDrafts] = useState<Record<string, string>>({});
+  const [groupAliasDrafts, setGroupAliasDrafts] = useState<Record<string, string>>({});
   const meshNames = useMemo(() => engine?.getRigMeshNames() ?? [], [engine, bones.length, enabled]);
+  const rigGroups: RigGroup[] = useMemo(() => engine?.getRigGroups() ?? [], [engine, bones, enabled, groupTick]);
   const selectedNode = bones.find((bone) => bone.name === selectedBone) ?? null;
+  const selectedHasChildren = Boolean(selectedBone && bones.some((b) => b.parentName === selectedBone));
   const distances = selectedBone ? engine?.getRigBoneDistances(selectedBone) : null;
 
   useEffect(() => {
@@ -72,9 +79,21 @@ export const RigEditorPanel: React.FC<RigEditorPanelProps> = ({
     setNewBoneParent((previous) => bones.some((bone) => bone.name === previous) ? previous : selectedBone ?? bones[0]?.name ?? '');
   }, [selectedBone, bones]);
 
+  useEffect(() => {
+    const names: Record<string, string> = {};
+    const aliases: Record<string, string> = {};
+    for (const grp of rigGroups) {
+      names[grp.id] = grp.name;
+      aliases[grp.id] = grp.aliases.join(', ');
+    }
+    setGroupNameDrafts(names);
+    setGroupAliasDrafts(aliases);
+  }, [rigGroups]);
+
   const run = (action: () => void, success?: string) => {
     try {
       action();
+      setGroupTick((t) => t + 1);
       onStructureChanged();
       setMessage(success ?? null);
     } catch (error) {
@@ -98,6 +117,25 @@ export const RigEditorPanel: React.FC<RigEditorPanelProps> = ({
     const boneName = event.dataTransfer.getData('text/rig-bone');
     if (!boneName || boneName === parentName) return;
     run(() => engine?.reparentRigBone(boneName, parentName), `Đã chuyển ${boneName} vào ${parentName}.`);
+  };
+
+  const updateGroupPhysics = (group: RigGroup, key: keyof RigGroupPhysics, value: number | boolean) => {
+    const basePhysics: RigGroupPhysics = group.physics ?? {
+      stiffness: 0.35,
+      damping: 0.45,
+      gravity: 0.6,
+      drag: 0.25,
+      coupling: 0.25,
+      collide: true,
+    };
+    run(() => {
+      engine?.updateRigGroup(group.id, {
+        physics: {
+          ...basePhysics,
+          [key]: value,
+        },
+      });
+    });
   };
 
   const undo = () => run(() => engine?.undoRigEdit());
@@ -215,6 +253,9 @@ export const RigEditorPanel: React.FC<RigEditorPanelProps> = ({
                 }} className="rounded bg-slate-700 px-1.5 text-slate-100"><Check className="w-3 h-3" /></button>
                 <button type="button" title="Đặt bone vào tâm mesh gần nhất" onClick={() => run(() => engine?.snapRigBone(selectedBone!), 'Đã snap bone vào tâm mesh gần nhất.')} className="rounded bg-slate-700 px-1.5 text-slate-100"><ScanLine className="w-3 h-3" /></button>
                 <button type="button" title="Khôi phục bone" onClick={() => run(() => engine?.resetRigBone(selectedBone!), 'Đã khôi phục bone theo template.')} className="rounded bg-slate-700 px-1.5 text-slate-100"><RotateCcw className="w-3 h-3" /></button>
+                {!isStandardBone(selectedBone) && selectedHasChildren && (
+                  <button type="button" title="Hòa tan bone (gộp weight về cha và nối con)" onClick={() => run(() => engine?.dissolveRigBone(selectedBone!), `Đã hòa tan bone ${selectedBone}.`)} className="rounded bg-amber-900/70 px-1.5 text-[9px] text-amber-100">Hòa tan</button>
+                )}
                 <button type="button" title="Xóa bone phụ" onClick={() => run(() => engine?.deleteRigBone(selectedBone!), 'Đã xóa bone.')} className="rounded bg-red-950 px-1.5 text-red-200"><Trash2 className="w-3 h-3" /></button>
               </div>
               <button type="button" onClick={() => {
@@ -237,6 +278,162 @@ export const RigEditorPanel: React.FC<RigEditorPanelProps> = ({
               const added = engine?.addRigBone(newBoneName, newBoneParent);
               if (added) { setNewBoneName('bone_extra'); selectBone(added); }
             }, 'Đã thêm bone phụ.')} className="rounded bg-emerald-600 px-2 text-slate-950"><Plus className="w-3 h-3" /></button>
+          </div>
+
+          <div className="rounded border border-slate-800 bg-[#12161f] p-2 space-y-2">
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setGroupsOpen((v) => !v)}
+                className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200"
+              >
+                <Layers className="w-3.5 h-3.5 text-emerald-400" />
+                Nhóm xương ({rigGroups.length})
+              </button>
+              <div className="flex gap-1">
+                <button
+                  type="button"
+                  title="Tự phát hiện chuỗi phụ kiện >= 3 bone"
+                  onClick={() => {
+                    let added: RigGroup[] = [];
+                    run(() => { added = engine?.applySuggestedRigGroups() ?? []; });
+                    setMessage(added.length > 0 ? `Đã thêm ${added.length} nhóm gợi ý.` : 'Không có chuỗi xương phụ chưa gắn nhóm.');
+                  }}
+                  className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] text-emerald-200"
+                >
+                  <Sparkles className="inline w-2.5 h-2.5 mr-0.5" />Gợi ý nhóm
+                </button>
+                {selectedBone && (
+                  <button
+                    type="button"
+                    title="Tạo nhóm từ chuỗi xương bắt đầu từ bone đang chọn"
+                    onClick={() => run(() => engine?.createRigGroupFromChain(selectedBone), `Đã tạo nhóm từ chuỗi ${selectedBone}.`)}
+                    className="rounded border border-slate-700 bg-[#181c26] px-1.5 py-0.5 text-[9px] text-slate-200"
+                  >
+                    + Từ chuỗi
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {groupsOpen && (
+              <div className="space-y-2">
+                {rigGroups.length === 0 ? (
+                  <div className="text-[10px] text-slate-500">
+                    Chưa có nhóm xương phụ. Chọn bone gốc phụ kiện rồi bấm "+ Từ chuỗi" hoặc bấm "Gợi ý nhóm".
+                  </div>
+                ) : (
+                  rigGroups.map((group) => (
+                    <div key={group.id} className="rounded border border-slate-800 bg-[#181c26] p-2 space-y-1.5">
+                      <div className="flex items-center gap-1">
+                        <input
+                          value={groupNameDrafts[group.id] ?? group.name}
+                          onChange={(e) => setGroupNameDrafts((prev) => ({ ...prev, [group.id]: e.target.value }))}
+                          onBlur={() => {
+                            const draft = (groupNameDrafts[group.id] ?? '').trim();
+                            if (draft && draft !== group.name) {
+                              run(() => engine?.updateRigGroup(group.id, { name: draft }), `Đã đổi tên nhóm thành "${draft}".`);
+                            }
+                          }}
+                          className="min-w-0 flex-1 rounded border border-slate-700 bg-[#10141b] px-1.5 py-0.5 text-[10px] text-slate-100"
+                        />
+                        <span className="rounded border border-slate-700 bg-[#0d1016] px-1.5 py-0.5 text-[9px] text-slate-400">
+                          {group.kind} · {group.boneIds.length}b
+                        </span>
+                        <button
+                          type="button"
+                          title="Xóa nhóm"
+                          onClick={() => run(() => engine?.deleteRigGroup(group.id), `Đã xóa nhóm "${group.name}".`)}
+                          className="rounded bg-red-950/70 px-1.5 py-0.5 text-red-200"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+
+                      <div className="text-[9px] text-slate-500 truncate">
+                        Neo: <span className="text-slate-300 font-mono-tabular">{group.anchorBoneId}</span> · Chuỗi:{' '}
+                        <span className="text-slate-300 font-mono-tabular">{group.boneIds.join(' → ')}</span>
+                      </div>
+
+                      <input
+                        value={groupAliasDrafts[group.id] ?? group.aliases.join(', ')}
+                        onChange={(e) => setGroupAliasDrafts((prev) => ({ ...prev, [group.id]: e.target.value }))}
+                        onBlur={() => {
+                          const parsed = (groupAliasDrafts[group.id] ?? '')
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          run(() => engine?.updateRigGroup(group.id, { aliases: parsed }));
+                        }}
+                        placeholder="Từ khóa alias (phân tách bằng dấu phẩy)"
+                        className="w-full rounded border border-slate-700 bg-[#10141b] px-1.5 py-0.5 text-[9px] text-slate-300"
+                      />
+
+                      {group.physics && (
+                        <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[9px] text-slate-400">
+                          <label className="flex flex-col">
+                            <span>Độ cứng ({group.physics.stiffness.toFixed(2)})</span>
+                            <input
+                              type="range"
+                              min="0.05"
+                              max="1"
+                              step="0.05"
+                              value={group.physics.stiffness}
+                              onChange={(e) => updateGroupPhysics(group, 'stiffness', Number(e.target.value))}
+                              className="accent-emerald-500"
+                            />
+                          </label>
+                          <label className="flex flex-col">
+                            <span>Giảm chấn ({group.physics.damping.toFixed(2)})</span>
+                            <input
+                              type="range"
+                              min="0.05"
+                              max="1"
+                              step="0.05"
+                              value={group.physics.damping}
+                              onChange={(e) => updateGroupPhysics(group, 'damping', Number(e.target.value))}
+                              className="accent-emerald-500"
+                            />
+                          </label>
+                          <label className="flex flex-col">
+                            <span>Trọng lực ({group.physics.gravity.toFixed(2)})</span>
+                            <input
+                              type="range"
+                              min="0"
+                              max="1.5"
+                              step="0.05"
+                              value={group.physics.gravity}
+                              onChange={(e) => updateGroupPhysics(group, 'gravity', Number(e.target.value))}
+                              className="accent-emerald-500"
+                            />
+                          </label>
+                          <label className="flex flex-col">
+                            <span>Cản gió ({group.physics.drag.toFixed(2)})</span>
+                            <input
+                              type="range"
+                              min="0"
+                              max="1"
+                              step="0.05"
+                              value={group.physics.drag}
+                              onChange={(e) => updateGroupPhysics(group, 'drag', Number(e.target.value))}
+                              className="accent-emerald-500"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1 col-span-2 text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={group.physics.collide}
+                              onChange={(e) => updateGroupPhysics(group, 'collide', e.target.checked)}
+                            />
+                            Va chạm capsule thân
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
 
           <button type="button" onClick={() => run(() => engine?.resetRig(), 'Đã reset toàn rig theo trạng thái ban đầu.')} className="w-full rounded border border-slate-700 bg-[#181c26] py-1.5 text-[10px] text-slate-300">

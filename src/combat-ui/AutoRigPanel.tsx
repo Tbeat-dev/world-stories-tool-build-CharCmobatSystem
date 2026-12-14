@@ -10,6 +10,26 @@ import {
 import { RIG_TEMPLATES, type RigExtraGroup, type RigExtras, type RigTemplateId } from '../rigging/RigTemplates';
 import { RigEditorPanel, type RigBoneNode } from './RigEditorPanel';
 import type { StudioEngine } from '../combat/StudioEngine';
+import {
+  Phase1PipelineSection,
+  type Phase1PipelineState,
+} from '../pipeline/Phase1PipelineSection';
+import {
+  Phase2RigSection,
+  type Phase2PipelineState,
+} from '../pipeline/Phase2RigSection';
+import {
+  Phase3_5StudioSection,
+  type Phase3_5PipelineState,
+} from '../pipeline/Phase3_5StudioSection';
+import { Phase6TestRunnerSection } from '../pipeline/Phase6TestRunnerSection';
+import type {
+  CapsuleOverrides,
+  LandmarkName,
+  NormalizeOptions,
+  SkinOptions,
+  WeightPaintTool,
+} from '../pipeline/types';
 
 interface AutoRigPanelProps {
   engine: StudioEngine | null;
@@ -34,6 +54,7 @@ interface AutoRigPanelProps {
   onToggleGuidedWizard: (val: boolean) => void;
   onImportRawModel: (file: File) => void;
   onLoadSampleUnrigged: () => void;
+  onLoadMauThoRaw?: () => void;
   onStartAutoRig: () => void;
   onUseExistingSkeleton: () => void;
   onContinueWizard: () => void;
@@ -43,6 +64,55 @@ interface AutoRigPanelProps {
   characterStatus?: 'raw' | 'rigged' | 'ready';
   characterHitbox?: { radius: number; halfSegment: number; center: [number, number, number] };
   characterNeedsCheck?: boolean;
+  p1State?: Phase1PipelineState;
+  onCancelPipelineWork?: () => void;
+  onUpdatePipelineNormalize?: (patch: Partial<NormalizeOptions>) => void;
+  onConfirmPipelineOrientation?: () => void;
+  onUpdatePipelineCapsule?: (overrides: CapsuleOverrides) => void;
+  onRefitPipelineCapsule?: () => void;
+  onTogglePipelineOverlay?: (patch: {
+    showFacingArrow?: boolean;
+    showCapsule?: boolean;
+    showOldBbox?: boolean;
+  }) => void;
+  onRebuildRigInstead?: () => void;
+  p2State?: Phase2PipelineState;
+  onRunPhase2?: () => void;
+  onRebuildFromLandmarks?: () => void;
+  onResetLandmarks?: () => void;
+  onConfirmArmsDown?: () => void;
+  onSelectLandmark?: (name: LandmarkName | null) => void;
+  onEditLandmarkCoord?: (name: LandmarkName, pos: [number, number, number]) => void;
+  onTogglePhase2Options?: (patch: {
+    editLandmarksEnabled?: boolean;
+    mirrorLandmarks?: boolean;
+    showLandmarks?: boolean;
+    showSkeleton?: boolean;
+  }) => void;
+  onOpenRigEditorFromPipeline?: () => void;
+  p35State?: Phase3_5PipelineState;
+  onStartOneClickWizard?: () => void;
+  onResumeWizardAfterConfirm?: () => void;
+  onRunPhase3Skinning?: (opts?: SkinOptions) => void;
+  onUpdateSkinOptions?: (patch: Partial<Pick<SkinOptions, 'hardness' | 'smoothIterations'>>) => void;
+  onToggleSkinHeatmap?: (enabled: boolean, boneName?: string) => void;
+  onAutoFixDoctor?: () => void;
+  onManualFixAction?: (action: 'auto_reskin' | 'edit_landmarks' | 'confirm_orientation' | 'edit_weights') => void;
+  onPlayProof3s?: () => void;
+  onUpdateWeightPaint?: (patch: Partial<{
+    enabled: boolean;
+    tool: WeightPaintTool;
+    boneName: string;
+    radius: number;
+    strength: number;
+    mirrorX: boolean;
+  }>) => void;
+  onUndoWeightPaint?: () => void;
+  onRedoWeightPaint?: () => void;
+  onExportS8Package?: (allowFailOverride: boolean) => void;
+  onImportS8Package?: (glbFile: File, profileFile?: File | null) => void;
+  onRerunPipelineStage?: (stage: 'S1' | 'S2' | 'S6') => void;
+  onNotify?: (msg: string) => void;
 }
 
 const RIG_STEPS: { id: RigProcessStep; label: string }[] = [
@@ -76,6 +146,7 @@ export const AutoRigPanel: React.FC<AutoRigPanelProps> = ({
   onToggleGuidedWizard,
   onImportRawModel,
   onLoadSampleUnrigged,
+  onLoadMauThoRaw,
   onStartAutoRig,
   onUseExistingSkeleton,
   onContinueWizard,
@@ -85,8 +156,43 @@ export const AutoRigPanel: React.FC<AutoRigPanelProps> = ({
   characterStatus = 'ready',
   characterHitbox,
   characterNeedsCheck = false,
+  p1State,
+  onCancelPipelineWork,
+  onUpdatePipelineNormalize,
+  onConfirmPipelineOrientation,
+  onUpdatePipelineCapsule,
+  onRefitPipelineCapsule,
+  onTogglePipelineOverlay,
+  onRebuildRigInstead,
+  p2State,
+  onRunPhase2,
+  onRebuildFromLandmarks,
+  onResetLandmarks,
+  onConfirmArmsDown,
+  onSelectLandmark,
+  onEditLandmarkCoord,
+  onTogglePhase2Options,
+  onOpenRigEditorFromPipeline,
+  p35State,
+  onStartOneClickWizard,
+  onResumeWizardAfterConfirm,
+  onRunPhase3Skinning,
+  onUpdateSkinOptions,
+  onToggleSkinHeatmap,
+  onAutoFixDoctor,
+  onManualFixAction,
+  onPlayProof3s,
+  onUpdateWeightPaint,
+  onUndoWeightPaint,
+  onRedoWeightPaint,
+  onExportS8Package,
+  onImportS8Package,
+  onRerunPipelineStage,
+  onNotify,
 }) => {
   const [showAdvancedRigEditor, setShowAdvancedRigEditor] = React.useState(false);
+  const [showLegacyRigSection, setShowLegacyRigSection] = React.useState(false);
+  const [showPhase6TestSuite, setShowPhase6TestSuite] = React.useState(false);
   const stepOrder = RIG_STEPS.map((s) => s.id);
   const activeIdx = currentStep ? stepOrder.indexOf(currentStep) : -1;
   const hasBlockingIssues = (analysis?.blockingIssues.length ?? 0) > 0;
@@ -136,12 +242,12 @@ export const AutoRigPanel: React.FC<AutoRigPanelProps> = ({
           <div className="field-label text-[10px] uppercase tracking-wide">Model đầu vào</div>
 
           <div className="grid grid-cols-2 gap-2">
-            <label className="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded bg-[#181c26] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 cursor-pointer">
-              <Upload className="w-3.5 h-3.5" />
-              Nhập Model (.glb/.gltf)
+            <label className="flex items-center justify-center gap-1.5 py-2 px-2 rounded bg-[#181c26] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-200 cursor-pointer">
+              <Upload className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Nhập (.glb/.obj/.fbx)</span>
               <input
                 type="file"
-                accept=".glb,.gltf"
+                accept=".glb,.gltf,.obj,.fbx"
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
@@ -153,13 +259,82 @@ export const AutoRigPanel: React.FC<AutoRigPanelProps> = ({
             <button
               type="button"
               onClick={onLoadSampleUnrigged}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded bg-[#181c26] hover:bg-slate-800 border border-slate-700 text-xs text-amber-300"
+              className="flex items-center justify-center gap-1.5 py-2 px-2 rounded bg-[#181c26] hover:bg-slate-800 border border-slate-700 text-[11px] text-amber-300"
             >
-              <Sparkles className="w-3.5 h-3.5" />
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
               Mesh Thô Mẫu
             </button>
           </div>
+          {onLoadMauThoRaw && (
+            <button
+              type="button"
+              onClick={onLoadMauThoRaw}
+              className="w-full py-1.5 px-2.5 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-[11px] font-medium text-sky-200"
+            >
+              Nạp mẫu AI thật: mau_tho.glb (S0 → S1 → S3)
+            </button>
+          )}
         </section>
+
+        {p1State && (
+          <Phase1PipelineSection
+            state={p1State}
+            onCancelWork={() => onCancelPipelineWork?.()}
+            onUpdateNormalize={(patch) => onUpdatePipelineNormalize?.(patch)}
+            onConfirmOrientation={() => onConfirmPipelineOrientation?.()}
+            onUpdateCapsule={(ov) => onUpdatePipelineCapsule?.(ov)}
+            onRefitCapsule={() => onRefitPipelineCapsule?.()}
+            onToggleOverlay={(patch) => onTogglePipelineOverlay?.(patch)}
+            onUseExistingSkeleton={onUseExistingSkeleton}
+            onRebuildRigInstead={() => onRebuildRigInstead?.()}
+          />
+        )}
+
+        {p2State && (
+          <Phase2RigSection
+            hasNormalizedModel={Boolean(p1State?.normalizeResult?.ok && p1State?.normalizeResult?.data)}
+            state={p2State}
+            onRunPhase2={() => onRunPhase2?.()}
+            onRebuildFromLandmarks={() => onRebuildFromLandmarks?.()}
+            onResetLandmarks={() => onResetLandmarks?.()}
+            onConfirmArmsDown={() => onConfirmArmsDown?.()}
+            onSelectLandmark={(name) => onSelectLandmark?.(name)}
+            onEditLandmarkCoord={(name, pos) => onEditLandmarkCoord?.(name, pos)}
+            onToggleOptions={(patch) => onTogglePhase2Options?.(patch)}
+            onOpenRigEditor={() => {
+              onOpenRigEditorFromPipeline?.();
+              setShowAdvancedRigEditor(true);
+            }}
+          />
+        )}
+
+        {p35State && (
+          <Phase3_5StudioSection
+            hasRawModel={Boolean(p1State?.cleanResult?.ok && p1State?.cleanResult?.data)}
+            cleanResult={p1State?.cleanResult ?? null}
+            normalizeResult={p1State?.normalizeResult ?? null}
+            capsuleResult={p1State?.capsuleResult ?? null}
+            analysisResult={p2State?.analysisResult ?? null}
+            landmarksResult={p2State?.landmarksResult ?? null}
+            skeletonFitResult={p2State?.skeletonFitResult ?? null}
+            boneNames={boneHierarchy.map((b) => b.name)}
+            state={p35State}
+            onStartOneClickWizard={() => onStartOneClickWizard?.()}
+            onResumeWizardAfterConfirm={() => onResumeWizardAfterConfirm?.()}
+            onRunSkinning={(opts) => onRunPhase3Skinning?.(opts)}
+            onUpdateSkinOptions={(patch) => onUpdateSkinOptions?.(patch)}
+            onToggleHeatmap={(enabled, boneName) => onToggleSkinHeatmap?.(enabled, boneName)}
+            onAutoFixDoctor={() => onAutoFixDoctor?.()}
+            onManualFixAction={(action) => onManualFixAction?.(action)}
+            onPlayProof3s={() => onPlayProof3s?.()}
+            onUpdateWeightPaint={(patch) => onUpdateWeightPaint?.(patch)}
+            onUndoWeightPaint={() => onUndoWeightPaint?.()}
+            onRedoWeightPaint={() => onRedoWeightPaint?.()}
+            onExportS8Package={(allow) => onExportS8Package?.(allow)}
+            onImportS8Package={(glb, prof) => onImportS8Package?.(glb, prof)}
+            onRerunStage={(st) => onRerunPipelineStage?.(st)}
+          />
+        )}
 
         {errorMessage && (
           <div className="p-2.5 rounded bg-red-500/10 border border-red-500/50 text-xs text-red-200">
@@ -226,145 +401,162 @@ export const AutoRigPanel: React.FC<AutoRigPanelProps> = ({
           </section>
         )}
 
-        {/* Skeleton Selector & Trigger */}
+        {/* Skeleton Selector & Trigger (Legacy / Existing Skeleton) */}
         <section className="border-t border-slate-800 pt-3 space-y-2.5">
-          {skeletonType === 'human' && (
-            <label className="block space-y-1">
-              <span className="text-[11px]">Template rig</span>
-              <select
-                value={rigTemplateId}
-                onChange={(event) => onSelectRigTemplate(event.target.value as RigTemplateId)}
-                className="w-full bg-[#181c26] border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100"
-              >
-                {RIG_TEMPLATES.map((template) => (
-                  <option key={template.id} value={template.id}>{template.label} · {template.description}</option>
-                ))}
-              </select>
-            </label>
-          )}
-          <label className="block space-y-1">
-            <span className="text-[11px]">Khung xương</span>
-            <select
-              value={skeletonType}
-              onChange={(e) => onSelectSkeletonType(e.target.value as SkeletonType)}
-              className="w-full bg-[#181c26] border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100"
-            >
-              {SKELETON_TYPES.map((st) => (
-                <option key={st.id} value={st.id}>
-                  {st.label}
-                </option>
-              ))}
-            </select>
-          </label>
+          <button
+            type="button"
+            onClick={() => setShowLegacyRigSection((v) => !v)}
+            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded bg-[#181c26] hover:bg-slate-800 border border-slate-700/80 text-xs text-slate-300 font-medium"
+          >
+            <span>Tuỳ chọn Template / Rig có sẵn</span>
+            <span className="text-[11px] text-slate-400">
+              {showLegacyRigSection ? 'Thu gọn' : 'Mở'}
+            </span>
+          </button>
 
-          {skeletonType === 'human' && rigTemplateId === 'chibi-extras' && (
-            <div className="grid grid-cols-3 gap-1 text-[10px] text-slate-300">
-              {(['ears', 'tail', 'cape'] as const).map((group) => (
-                <label key={group} className="flex items-center gap-1 rounded bg-[#181c26] border border-slate-800 px-1.5 py-1">
-                  <input type="checkbox" checked={rigExtras[group]} onChange={(event) => onToggleRigExtra(group, event.target.checked)} />
-                  {group === 'ears' ? 'Tai' : group === 'tail' ? 'Đuôi' : 'Áo choàng'}
+          {showLegacyRigSection && (
+            <div className="space-y-2.5">
+              {skeletonType === 'human' && (
+                <label className="block space-y-1">
+                  <span className="text-[11px]">Template rig</span>
+                  <select
+                    value={rigTemplateId}
+                    onChange={(event) => onSelectRigTemplate(event.target.value as RigTemplateId)}
+                    className="w-full bg-[#181c26] border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    {RIG_TEMPLATES.map((template) => (
+                      <option key={template.id} value={template.id}>{template.label} · {template.description}</option>
+                    ))}
+                  </select>
                 </label>
-              ))}
+              )}
+              <label className="block space-y-1">
+                <span className="text-[11px]">Khung xương</span>
+                <select
+                  value={skeletonType}
+                  onChange={(e) => onSelectSkeletonType(e.target.value as SkeletonType)}
+                  className="w-full bg-[#181c26] border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  {SKELETON_TYPES.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {skeletonType === 'human' && rigTemplateId === 'chibi-extras' && (
+                <div className="grid grid-cols-3 gap-1 text-[10px] text-slate-300">
+                  {(['ears', 'tail', 'cape'] as const).map((group) => (
+                    <label key={group} className="flex items-center gap-1 rounded bg-[#181c26] border border-slate-800 px-1.5 py-1">
+                      <input type="checkbox" checked={rigExtras[group]} onChange={(event) => onToggleRigExtra(group, event.target.checked)} />
+                      {group === 'ears' ? 'Tai' : group === 'tail' ? 'Đuôi' : 'Áo choàng'}
+                    </label>
+                  ))}
+                </div>
+              )}
+
+              {skeletonType === 'human' && (rigTemplateId === 'chibi' || rigTemplateId === 'chibi-extras') && (
+                <label className="block text-[10px] text-slate-400">
+                  Độ cứng vùng đầu · {Math.round(rigHeadStiffness * 100)}%
+                  <input type="range" min="0.5" max="0.98" step="0.01" value={rigHeadStiffness} onChange={(event) => onSetRigHeadStiffness(Number(event.target.value))} className="w-full accent-emerald-500" />
+                </label>
+              )}
+
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={guidedWizardMode}
+                  onChange={(e) => onToggleGuidedWizard(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span>Xác nhận skeleton trước khi skin</span>
+              </label>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={hasBlockingIssues || hasNoTemplate}
+                  onClick={onStartAutoRig}
+                  title={hasNoTemplate ? 'Chọn template hoặc dùng skeleton có sẵn.' : undefined}
+                  className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-semibold text-xs"
+                >
+                  <Wand2 className="w-3.5 h-3.5" />
+                  Tạo rig tự động (Legacy)
+                </button>
+                {analysis && !rigSummary && (
+                  <button
+                    type="button"
+                    onClick={onCancelStaging}
+                    className="py-2 px-2.5 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 border border-slate-700"
+                  >
+                    Huỷ
+                  </button>
+                )}
+              </div>
+
+              {hasNoTemplate && (
+                <p className="text-[11px] text-amber-200">
+                  Chọn template hoặc dùng skeleton có sẵn.
+                </p>
+              )}
+
+              {hasExistingRig && (
+                <button
+                  type="button"
+                  disabled={hasBlockingIssues}
+                  onClick={onUseExistingSkeleton}
+                  className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-40 disabled:cursor-not-allowed border border-emerald-500/40 text-emerald-200 font-semibold text-xs"
+                >
+                  Dùng skeleton có sẵn · giữ {analysis?.existingBoneCount} xương / {analysis?.skinnedMeshCount} skin
+                </button>
+              )}
             </div>
           )}
+        </section>
 
-          {skeletonType === 'human' && (rigTemplateId === 'chibi' || rigTemplateId === 'chibi-extras') && (
-            <label className="block text-[10px] text-slate-400">
-              Độ cứng vùng đầu · {Math.round(rigHeadStiffness * 100)}%
-              <input type="range" min="0.5" max="0.98" step="0.01" value={rigHeadStiffness} onChange={(event) => onSetRigHeadStiffness(Number(event.target.value))} className="w-full accent-emerald-500" />
-            </label>
-          )}
+        {/* Legacy Step Progress List (only shown when legacy rig flow is active or expanded) */}
+        {(showLegacyRigSection || currentStep !== null || wizardAwaitingConfirm) && (
+          <section className="border-t border-slate-800 pt-3 space-y-1.5">
+            <h3 className="text-xs font-semibold text-slate-300">Tiến trình quy trình (Legacy)</h3>
+            {RIG_STEPS.map((st, idx) => {
+              const done = rigSummary ? true : activeIdx > idx;
+              const current = !rigSummary && activeIdx === idx;
+              return (
+                <div
+                  key={st.id}
+                  className={`flex items-center justify-between px-2.5 py-1.5 rounded text-xs border ${
+                    current
+                      ? 'bg-amber-500/15 border-amber-500/50 text-amber-200'
+                      : done
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        : 'bg-[#181c26] border-slate-800 text-slate-500'
+                  }`}
+                >
+                  <span>{st.label}</span>
+                  <span className="text-[10px] font-mono-tabular">
+                    {done ? 'Xong' : current ? 'Đang chờ' : '—'}
+                  </span>
+                </div>
+              );
+            })}
 
-          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={guidedWizardMode}
-              onChange={(e) => onToggleGuidedWizard(e.target.checked)}
-              className="accent-amber-500"
-            />
-            <span>Xác nhận skeleton trước khi skin</span>
-          </label>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={hasBlockingIssues || hasNoTemplate}
-              onClick={onStartAutoRig}
-              title={hasNoTemplate ? 'Chọn template hoặc dùng skeleton có sẵn.' : undefined}
-              className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-semibold text-xs"
-            >
-              <Wand2 className="w-3.5 h-3.5" />
-              Tạo rig tự động
-            </button>
-            {analysis && !rigSummary && (
-              <button
-                type="button"
-                onClick={onCancelStaging}
-                className="py-2 px-2.5 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 border border-slate-700"
-              >
-                Huỷ
-              </button>
+            {wizardAwaitingConfirm && (
+              <div className="p-2.5 rounded bg-amber-500/10 border border-amber-500/40 space-y-2 mt-2">
+                <div className="text-xs text-amber-200">
+                  Đang tạm dừng tại bước <strong>EditSkeleton</strong>. Kiểm tra tỷ lệ khung xương mẫu rồi nhấn Tiếp tục để thực hiện WeightSkin.
+                </div>
+                <button
+                  type="button"
+                  onClick={onContinueWizard}
+                  className="w-full py-1.5 px-3 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs"
+                >
+                  Tiếp tục (WeightSkin & BindPose)
+                </button>
+              </div>
             )}
-          </div>
-
-          {hasNoTemplate && (
-            <p className="text-[11px] text-amber-200">
-              Chọn template hoặc dùng skeleton có sẵn.
-            </p>
-          )}
-
-          {hasExistingRig && (
-            <button
-              type="button"
-              disabled={hasBlockingIssues}
-              onClick={onUseExistingSkeleton}
-              className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-40 disabled:cursor-not-allowed border border-emerald-500/40 text-emerald-200 font-semibold text-xs"
-            >
-              Dùng skeleton có sẵn · giữ {analysis?.existingBoneCount} xương / {analysis?.skinnedMeshCount} skin
-            </button>
-          )}
-        </section>
-
-        {/* Step Progress List */}
-        <section className="border-t border-slate-800 pt-3 space-y-1.5">
-          <h3 className="text-xs font-semibold text-slate-300">Tiến trình quy trình</h3>
-          {RIG_STEPS.map((st, idx) => {
-            const done = rigSummary ? true : activeIdx > idx;
-            const current = !rigSummary && activeIdx === idx;
-            return (
-              <div
-                key={st.id}
-                className={`flex items-center justify-between px-2.5 py-1.5 rounded text-xs border ${
-                  current
-                    ? 'bg-amber-500/15 border-amber-500/50 text-amber-200'
-                    : done
-                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                      : 'bg-[#181c26] border-slate-800 text-slate-500'
-                }`}
-              >
-                <span>{st.label}</span>
-                <span className="text-[10px] font-mono-tabular">
-                  {done ? 'Xong' : current ? 'Đang chờ' : '—'}
-                </span>
-              </div>
-            );
-          })}
-
-          {wizardAwaitingConfirm && (
-            <div className="p-2.5 rounded bg-amber-500/10 border border-amber-500/40 space-y-2 mt-2">
-              <div className="text-xs text-amber-200">
-                Đang tạm dừng tại bước <strong>EditSkeleton</strong>. Kiểm tra tỷ lệ khung xương mẫu rồi nhấn Tiếp tục để thực hiện WeightSkin.
-              </div>
-              <button
-                type="button"
-                onClick={onContinueWizard}
-                className="w-full py-1.5 px-3 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs"
-              >
-                Tiếp tục (WeightSkin & BindPose)
-              </button>
-            </div>
-          )}
-        </section>
+          </section>
+        )}
 
         {/* Rig Quality Summary */}
         {rigSummary && (
@@ -425,7 +617,7 @@ export const AutoRigPanel: React.FC<AutoRigPanelProps> = ({
           </section>
         )}
 
-        <section className="border-t border-slate-800 pt-3">
+        <section className="border-t border-slate-800 pt-3 space-y-3">
           <button
             type="button"
             onClick={() => setShowAdvancedRigEditor((v) => !v)}
@@ -437,7 +629,7 @@ export const AutoRigPanel: React.FC<AutoRigPanelProps> = ({
             </span>
           </button>
           {showAdvancedRigEditor && (
-            <div className="mt-3">
+            <div>
               <RigEditorPanel
                 engine={engine}
                 bones={boneHierarchy}
@@ -446,6 +638,23 @@ export const AutoRigPanel: React.FC<AutoRigPanelProps> = ({
                 onStructureChanged={onRigStructureChanged}
               />
             </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowPhase6TestSuite((v) => !v)}
+            className="w-full flex items-center justify-between px-2.5 py-2 rounded bg-[#181c26] hover:bg-slate-800 border border-amber-500/30 text-xs text-amber-200 font-medium"
+          >
+            <span>Kiểm thử Pipeline (A–H)</span>
+            <span className="text-[11px] text-slate-400">
+              {showPhase6TestSuite ? 'Thu gọn' : 'Mở'}
+            </span>
+          </button>
+          {showPhase6TestSuite && (
+            <Phase6TestRunnerSection
+              getRendererMemory={() => engine?.getRendererMemoryStats() ?? { geometries: 0, textures: 0 }}
+              onNotify={onNotify}
+            />
           )}
         </section>
       </div>

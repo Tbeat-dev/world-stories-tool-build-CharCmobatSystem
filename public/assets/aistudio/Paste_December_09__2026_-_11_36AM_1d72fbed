@@ -1,0 +1,460 @@
+# Prompt AI Studio: Pipeline "Model thô → Nhân vật dùng được"
+
+**Mục tiêu:** nạp một model thô (chỉ có mesh: chưa có xương, chưa có skin, chưa biết kích thước, hướng, capsule) và app tự dựng ra **Character Package** dùng được ngay cho Animation, Combat và Export. Mọi bước đều **có số đo để kiểm chứng**, không có bước nào "tin là chạy".
+
+**Cách dùng:** dán **PHẦN 0** một lần, rồi từng **PHASE P1 → P6**. Chỉ sang phase sau khi phase trước PASS bộ tự kiểm thử trong app. Dán **Khối báo cáo** cuối mỗi phase.
+
+---
+
+## 1. Phân tích: vì sao công cụ chưa "hiệu quả thực tế"
+
+Các lỗi thật đã gặp đều cùng một gốc: **thiếu bước chuẩn hoá và kiểm chứng giữa các công đoạn**.
+
+| Triệu chứng thực tế | Nguyên nhân gốc | Cách pipeline này chặn lại |
+|---|---|---|
+| Model ghép animation bị đứng T-pose | Model thô chưa có xương/skin, nhưng UI vẫn cho vào tab Animation | **Cổng chặn**: tab Animation khoá cho tới khi rig đạt hạng ≥ C |
+| Auto-Rig ra 1 bone, các xương chồng lên nhau | Đặt xương theo tỉ lệ người thật; model chibi/lệch pose thì khớp sai, không ai kiểm tra | Dò landmark theo **hình dạng thật** + kiểm tra trùng/độ dài xương + dừng khi sai |
+| Capsule quá rộng, lệch, vũ khí nằm ở đáy capsule | Capsule lấy từ bounding box (kéo bởi tay dang, kiếm, đuôi) và pivot sai | Tính capsule bằng **phân vị bền vững** trên phần thân, loại phần phụ, pivot ở chân |
+| Kích thước/hướng sai (cm vs m, Z-up, quay lưng) | Không chuẩn hoá đầu vào | Bước Normalize có xác nhận hướng bằng mũi tên |
+
+**Kết quả kỳ vọng (Definition of Done):** từ file GLB/OBJ/FBX thô → bấm **"Dựng nhân vật"** → ra:
+1. `character.glb`: mesh đã chuẩn hoá (Y-up, mét, chân ở y=0, mặt hướng +Z) + skeleton + skin weights + socket.
+2. `character.profile.json`: kích thước, capsule, bản đồ xương, landmark, báo cáo chất lượng.
+3. Báo cáo hạng **A / B / C / Fail** kèm ảnh test pose, và chính nhân vật đó phát được animation mẫu mà không méo.
+
+---
+
+## PHẦN 0 — Luật chung (dán đầu tiên)
+
+```
+You are modifying the existing app (BLADEFORGE COMBAT STUDIO / T-BEAT CHARACTER ENGINE).
+Add a deterministic "Raw Model -> Rigged Character" pipeline. Do NOT redesign the existing UI style
+and do NOT break existing tabs. First inspect the existing code (rig/skeleton/capsule/animation
+modules, bone role names, and the viewport) and REUSE what exists; do not create duplicates.
+
+HARD RULES
+1. The pipeline is pure algorithms. NO LLM / network calls anywhere in it. (AI Studio blocks
+   client-side Gemini calls anyway; any future AI feature must go through a server endpoint.)
+2. Heavy work (voxelization, slicing, skinning) runs in a Web Worker with progress reporting and a
+   Cancel button. The main thread must never block for more than ~100 ms.
+3. Every stage is a pure function: input artifact -> output artifact (+ diagnostics). No hidden state.
+   Stages can be re-run individually from the UI and cached by input hash.
+4. NEVER silently produce a bad result. Each stage returns { ok, confidence 0..1, warnings[], errors[] }.
+   Low confidence -> ask the user (guided correction). Failed validation -> block "Export rigged".
+5. Keep the existing bone role names exactly (root, hips, spine, chest, neck, head, shoulder_l/r,
+   upper_arm_l/r, forearm_l/r, hand_l/r, thigh_l/r, shin_l/r, foot_l/r) so Animation, AI Pose, Combat
+   and VFX keep working. Optional extras (toe_l/r, jaw) are allowed but never required.
+6. Y-up, meters, character faces +Z, +X is the character's LEFT, feet rest at y = 0, pivot at the feet center.
+7. Dispose geometries/materials/textures/workers on cleanup. No duplicate render loops or listeners.
+8. All user-facing text in Vietnamese. Never throw to the UI; show a message with a suggested fix.
+9. Never claim a feature works unless implemented AND tested. Report PASS / FAIL / NOT RUN.
+10. Make the smallest change that satisfies the phase. Do not rewrite working modules.
+```
+
+---
+
+## 2. Kiến trúc và hợp đồng dữ liệu (cho mọi phase)
+
+```
+Folder: src/pipeline/  (stages as pure TS modules, worker entry: pipeline.worker.ts)
+
+type StageResult<T> = { ok: boolean; confidence: number; data?: T; warnings: string[]; errors: string[]; ms: number }
+
+S0 sanitize   : RawImport -> CleanMesh
+S1 normalize  : CleanMesh -> NormalizedMesh        // units, up axis, facing, pivot, target height
+S2 analyze    : NormalizedMesh -> BodyAnalysis     // voxels, slices, appendages, pose type, proportion profile
+S3 capsule    : BodyAnalysis -> CapsuleFit         // movement capsule + hurtbox segments
+S4 landmarks  : BodyAnalysis -> Landmarks          // with per-landmark confidence, user-editable
+S5 skeleton   : Landmarks -> SkeletonFit           // 20 bones (+ optional), orientations, mirror enforced
+S6 skin       : NormalizedMesh + SkeletonFit -> SkinResult   // weights, max 4 influences
+S7 validate   : everything -> QualityReport        // checks, grade, test-pose renders
+S8 package    : everything -> CharacterPackage     // glb + profile.json
+
+interface CleanMesh { geometry: BufferGeometry (merged, indexed); rigidParts: RigidPart[]; hadSkeleton: boolean;
+                      existingBones?: string[]; triCount: number; issues: string[] }
+interface NormalizedMesh { geometry; heightMeters: number; transformApplied: Matrix4; facingConfidence: number }
+interface BodyAnalysis { bounds; slices: SliceProfile[]; poseType: 'T'|'A'|'arms_down'|'other';
+   proportion: 'realistic'|'chibi'|'stocky'; coreMask: Uint8Array; appendages: Appendage[]; symmetryScore: number }
+interface CapsuleFit { radius: number; height: number; centerXZ: [number,number]; offsetY: number;
+   hurtboxes: { name: 'head'|'torso'|'legs'|'arms'; radius: number; height: number; center: [number,number,number] }[];
+   containedRatio: number; oversizeRatio: number }
+interface Landmarks { points: Record<LandmarkName, { pos: [number,number,number]; confidence: number; userEdited: boolean }> }
+interface SkeletonFit { bones: { name: string; parent: string|null; head: [x,y,z]; tail: [x,y,z]; roll: number }[];
+   templateId: string; symmetryError: number }
+interface SkinResult { indices: Uint16Array; weights: Float32Array; // 4 influences per vertex
+   stats: { maxInfluences: 4; vertsWithBleed: number; ms: number } }
+interface QualityReport { grade: 'A'|'B'|'C'|'Fail'; checks: { id: string; status: 'PASS'|'WARN'|'FAIL'; value: number; limit: number; note: string }[] }
+interface CharacterProfile { version: 1; source: { fileName: string; hash: string }; heightMeters: number;
+   capsule: CapsuleFit; skeleton: SkeletonFit; landmarks: Landmarks; quality: QualityReport; bindPose: 'T'|'A'|'other' }
+```
+
+---
+
+## PHASE P1 — Nhập, chuẩn hoá, capsule (chưa cần xương)
+
+```
+PHASE P1: IMPORT + SANITIZE + NORMALIZE + CAPSULE  (src/pipeline: S0, S1, S2-lite, S3)
+
+S0 SANITIZE
+- Load GLB/GLTF (GLTFLoader), OBJ, FBX. Merge all meshes into one indexed geometry, apply node transforms,
+  fix negative scales (flip winding), drop cameras/lights/empties, report triangle count (warn > 150k).
+- If the file already contains a SkinnedMesh/skeleton: set hadSkeleton=true, map existing bone names to our
+  roles (Mixamo "mixamorig:", Rigify "DEF-", generic left/right variants). Offer "Dùng rig có sẵn" or
+  "Gỡ rig và dựng lại". Do not rig twice.
+- Separate disconnected components. Mark small components (< 5% of total volume, not touching the main
+  body) as RigidPart (weapon, helmet, accessory): they are excluded from body measurements and later
+  attached rigidly to the nearest bone.
+
+S1 NORMALIZE (with confirmation UI)
+- Units: guess from the tallest dimension (e.g. > 50 => centimeters, < 0.05 => millimeters), show the guess,
+  let the user override. Ask for "Chiều cao mục tiêu" (m), default 1.8; scale uniformly to it.
+- Up axis: candidate axes scored by left/right mirror symmetry and by mass distribution
+  (feet side is wider/heavier near the bottom for most characters). Show confidence.
+- Facing: compare the lowest 4% of vertices (feet) against the band 6–12% height (shins):
+  the feet centroid shifts toward the front. Confidence < 0.7 => user must pick.
+- UI: a big arrow gizmo "Mặt trước" on the model, buttons Xoay 90° / Lật 180° / Đổi trục lên, and
+  "Xác nhận hướng". Auto result is a default, the user confirms in one click.
+- Pivot: translate so the feet center is at (0,0,0) and minY = 0 (feet center = median XZ of the lowest 2%).
+
+S3 CAPSULE (robust, NOT from the bounding box)
+- Body core = vertices of the main body only: exclude RigidParts and appendages (arms away from the torso,
+  tails, wings, weapons). Detect arms in T/A pose as lobes extending beyond the torso width in the shoulder band.
+- height = model height (minY..maxY of core, ±1%).
+- radius = 90th percentile of the horizontal distance from the vertical axis for core vertices in the
+  band 15%–75% of height, plus 1 cm padding, then clamped to a fraction of the height h:
+  realistic/stocky [0.08h, 0.18h], chibi [0.15h, 0.35h]. If the clamp is hit, add a warning.
+  The axis is the MEDIAN XZ of core vertices (not the bbox center, so a sword never shifts it).
+- offsetY so the capsule bottom touches y = 0. Capsule center = (axisX, height/2, axisZ).
+- Hurtboxes: head, torso, legs (and arms when they stay inside), each fit by the same robust method.
+- Output containedRatio (share of core vertices inside) and oversizeRatio (capsule radius / needed radius).
+- UI: translucent capsule + wire, numeric fields (cm), sliders for radius/height/offset, "Fit lại",
+  and a toggle to show the old bbox for comparison.
+
+SELF-TEST (build the test generator now, used by every later phase) — see section 3.
+
+ACCEPTANCE (all auto-run by "Chạy bộ kiểm thử pipeline"):
+1. Height after normalize = target ±0.5%; minY = 0 ±1 mm; feet center at XZ origin ±1 cm.
+2. Orientation correct on all self-test models (rotated 90/180, Z-up, cm units, off-center pivot).
+3. Capsule height ±1%, containedRatio >= 0.95, oversizeRatio <= 1.3, and a sword/arms spread never
+   changes radius by more than 5% compared to the same model without them.
+4. A model that already has a skeleton is detected and not re-rigged by default.
+5. Main thread never blocked > 100 ms on a 50k-triangle model.
+```
+
+---
+
+## PHASE P2 — Phân tích hình dạng, landmark, đặt skeleton
+
+```
+PHASE P2: ANALYZE + LANDMARKS + SKELETON FIT  (S2 full, S4, S5)
+
+S2 ANALYZE
+- Voxelize the normalized body core (grid ~64^3, scaled to the model; use surface voxelization + flood fill).
+  Make 128 horizontal slices; for each: connected components (blobs), width, depth, centroid.
+- Pose type: T (arms extend horizontally), A (arms diagonal), arms_down (arms merged with torso), other.
+  Measure arm direction by PCA of the arm lobe voxels, not by assuming horizontal.
+- Proportion profile: head height ratio (head / total): <= 0.18 realistic, 0.18–0.28 stocky, > 0.28 chibi.
+  Use it to choose joint prior windows (do NOT use realistic human ratios for chibi models).
+
+S4 LANDMARKS (each with confidence)
+Required: head_top, chin/neck, shoulder_l/r, elbow_l/r, wrist_l/r, hip_center, crotch, knee_l/r,
+ankle_l/r, toe_l/r.
+- Start from priors for the detected proportion profile, then refine from the real shape:
+  crotch = height where the two leg blobs merge; ankles = narrowest band near the bottom;
+  neck = narrowest band between the head and shoulder band; shoulders from the arm lobe roots;
+  wrist/elbow along the PCA axis of each arm (elbow = mid or the bend point if bent).
+- Confidence = how well the feature matches the expected window (± tolerance) and left/right agreement.
+- Mirror enforcement: left/right landmarks are averaged around the symmetry plane; keep the original if
+  the model is intentionally asymmetric and symmetryScore < 0.8 (warn).
+- UI "Chỉnh landmark": editable points directly on the mesh (raycast click or drag along the surface),
+  low-confidence points in orange, a "Đối xứng" toggle that mirrors an edit, and "Dựng lại từ landmark".
+  If arms are merged with the torso (arms_down), require the user to confirm shoulder/elbow/wrist.
+
+S5 SKELETON FIT (template -> real joints)
+- Use the 20-bone human template (reuse the existing template/Rig Editor if it exists). Place joints from
+  the landmarks: hips between hip_center and crotch, spine/chest interpolated, neck/head from the neck
+  landmark and head_top, shoulder bones from chest to the shoulder joint, limbs from landmark chains.
+- Bone orientation: bone Y/forward axis points to its child; roll uses the limb plane normal, falling back
+  to the character forward axis for straight limbs. Left/right use mirrored rolls.
+- Hard sanity rules (reject and report, never "fix silently"):
+  * bone count equals the template count; every bone length >= 1.5% of height;
+  * no two joint positions closer than 0.5% of height unless they are parent/child pivots;
+  * the chain is connected (every child head == parent tail within 1 mm);
+  * arm bones lie inside or touch the body volume.
+- This directly prevents the "1 bone / bones stacked on each other" failure.
+- UI: show the skeleton with joint spheres colored by confidence, bone list with lengths, and a button
+  "Mở Rig Editor" to hand-adjust. Save the result as a SkeletonFit.
+
+ACCEPTANCE:
+1. On synthetic ground-truth models (T-pose, A-pose, chibi, with sword, cm-scaled) landmark error < 3% height
+   (chibi < 4%), symmetry error < 1.5% height, all sanity rules PASS.
+2. A chibi self-test model gets the chibi profile and a skeleton with 20 distinct, non-overlapping bones.
+3. arms_down model: the app asks for shoulder/elbow/wrist confirmation instead of guessing.
+4. Re-running with edited landmarks changes the skeleton accordingly.
+```
+
+---
+
+## PHASE P3 — Skinning tự động
+
+```
+PHASE P3: AUTO SKINNING  (S6, Web Worker)
+
+Algorithm (stable, no ML):
+1. Volumetric geodesic weights: build a voxel graph of the body; for every bone segment compute the shortest
+   path distance in voxels from each surface vertex to the bone (so an arm never takes weight from the torso
+   it merely touches). Weight w_b = 1 / (d_b + eps)^p with p ~ 3 (user "Độ cứng" slider 1–5).
+2. Constraints: vertices within the hand region -> hand 100%, head region -> head 100%, feet -> foot 100%
+   (regions from the landmarks). Keep at most 4 influences per vertex; drop weights < 0.01; normalize.
+3. Smoothing: 3 iterations of Laplacian smoothing over mesh edges, then re-normalize (keep constraints).
+4. Rigid parts (weapon/helmet/accessories): weight 1 to the nearest bone (weapon-like part near a hand -> hand).
+   Show them in the explorer so the user can reassign a bone.
+5. Progress bar per bone, Cancel, and a time budget: <= 10 s for 50k triangles on a typical laptop.
+   If exceeded, reduce the voxel resolution automatically and warn.
+6. UI: "Xem trọng số" — choose a bone, color vertices by its weight (blue -> red), toggle on the model.
+
+ACCEPTANCE:
+1. Every vertex: weights sum to 1 ± 1e-3, <= 4 influences, no NaN.
+2. Raising an arm 90° moves torso vertices farther than 0.25*arm length from the shoulder by < 2 cm.
+3. Skinning finishes within the time budget and the UI stays responsive.
+4. Changing "Độ cứng" visibly changes the weight heatmap.
+```
+
+---
+
+## PHASE P4 — Validation Doctor + chứng minh bằng animation
+
+```
+PHASE P4: QUALITY REPORT ("Bác sĩ rig") + PROOF  (S7)
+
+Run automatically after skinning; also available as a button.
+
+Checks (id, value, limit, PASS/WARN/FAIL):
+- weights_valid: 0 invalid vertices.
+- bone_sanity: all P2 sanity rules PASS.
+- symmetry: joint symmetry error < 1.5% height; weight symmetry error < 5%.
+- capsule_fit: containedRatio >= 0.95 and oversizeRatio <= 1.3.
+- orientation: facing +Z, minY = 0.
+- Deformation tests with 6 standard poses (apply to the skinned mesh):
+  arm raise 90° (L/R), elbow bend 90°, knee bend 90°, spine bend 30°, head yaw 60°, hip abduction 30°.
+  Metrics per pose: (a) weight bleed: vertices unrelated to the posed limb that move > 2% height;
+  (b) volume loss at the joint (local volume ratio >= 0.7); (c) stretch spikes: edge length ratio > 3.
+- Proof animation: play a built-in procedural idle + walk + slash on the character for 3 seconds and verify
+  no NaN, max vertex displacement bounded (< 1.2 x height), no explosion.
+Grade: A = no WARN/FAIL; B = WARN only; C = FAIL only in deformation metrics (still usable);
+Fail = any FAIL in weights_valid / bone_sanity / orientation.
+
+UI: report card with a grade badge, the checks table, and thumbnails of the 6 test poses (render to small
+canvases, then dispose). Buttons for each failing check: "Sửa tự động" (re-skin with another hardness and
+more smoothing, or refit landmarks), "Chỉnh thủ công" (go to landmark editor / weight view).
+
+GATES (important for real-world use):
+- The Animation, Combat and AI tabs show "Chưa có rig hợp lệ" with a link to the pipeline until grade >= C.
+- "Xuất rig" is blocked on Fail unless the user explicitly overrides with a warning.
+
+ACCEPTANCE:
+1. Self-test models reach grade A or B; a deliberately broken model (bad weights/overlapping bones)
+   reaches Fail and the app says exactly why.
+2. The Animation tab is locked for a raw un-rigged model and unlocks after a successful run.
+3. Proof animation plays on the rigged character without distortion.
+```
+
+---
+
+## PHASE P5 — Sửa tay tối thiểu, gói xuất, một nút "Dựng nhân vật"
+
+```
+PHASE P5: MANUAL TOUCH-UP + PACKAGE + ONE-CLICK FLOW  (S8 + UI)
+
+1. Weight paint (minimal): brush Add / Subtract / Smooth for the selected bone, radius, strength, mirror
+   toggle, undo/redo (Ctrl+Z/Ctrl+Y, max 50). Re-normalize and keep <= 4 influences after every stroke.
+2. ONE-CLICK FLOW: button "Dựng nhân vật" runs S0 -> S8 with progress per stage. It stops only where it
+   needs the user (orientation confirm, low-confidence landmarks, arms_down). After each correction it resumes.
+3. Wizard layout per stage (keep the existing visual style): stage cards with status icon, confidence
+   badge, duration, "Chạy lại" and "Chỉnh". The viewport shows overlays per stage: orientation arrow,
+   slice lines, landmarks, capsule, skeleton, weight heatmap, test poses.
+4. PACKAGE EXPORT
+   - character.glb via GLTFExporter: normalized mesh, skeleton, skin, socket nodes (socket_hand_r,
+     socket_hand_l, socket_chest, socket_root, plus weapon base/tip when a RigidPart weapon exists),
+     and the profile as glTF extras.
+   - character.profile.json (CharacterProfile v1). Re-importing the pair restores everything without re-running.
+   - Cache by source file hash so reopening a project does not recompute.
+5. PROJECT SAVE/LOAD keeps pipeline settings, landmark edits and weight edits (profile + edits JSON;
+   never store the raw binary in localStorage).
+
+ACCEPTANCE:
+1. Raw GLB in -> press "Dựng nhân vật" -> graded rig out, with only the confirmations truly required.
+2. Export then re-import character.glb + profile.json reproduces the same capsule, skeleton and weights.
+3. After a rig is built, the Animation tab plays a library clip on the character without T-pose or distortion.
+4. Weight paint undo/redo restores exact weights.
+```
+
+---
+
+## PHASE P6 — Bộ kiểm thử toàn diện + model thật `mau_tho.glb`
+
+**Về `mau_tho.glb`:** đây là model thô T-pose sinh bằng AI (không xương, không skin, không animation). Model sinh bằng AI thường có đặc điểm: một mesh liền, tam giác nhiều và không đều, có thể hở hoặc có cạnh lỗi, kích thước/hướng bất kỳ (hay bị Z-up hoặc quay lưng), ngón tay dính nhau, quần áo là một khối dính vào thân. Bộ test phải phủ đúng các điểm này.
+
+**Đưa file vào app:** đặt `mau_tho.glb` vào `public/testdata/mau_tho.glb` của dự án AI Studio (upload vào cây file), đồng thời có nút "Chọn file test" làm dự phòng. Nếu app không tìm thấy file thì ghi **NOT RUN**, tuyệt đối không bịa kết quả. Không lưu binary vào localStorage.
+
+```
+PHASE P6: FULL TEST SUITE  (src/pipeline/tests/ + a dev "Test Runner" panel)
+
+0. TEST RUNNER (in-app, no external tooling)
+   - Panel "Kiểm thử" with groups and a "Chạy tất cả" button; each test shows PASS/WARN/FAIL/NOT RUN,
+     measured value, limit, duration, and a short Vietnamese explanation of a failure + the stage to look at.
+   - Seeded RNG everywhere (reproducible). Tests run in the same Worker pipeline as production code.
+   - "Xuất báo cáo": download pipeline-test-report.json and .md and a "Sao chép báo cáo" button
+     (environment, browser, per-test results, timings, grade, key numbers) so the user can paste it back
+     to the developer/AI for debugging. Thumbnails optional (small canvases, disposed after use).
+
+A. UNIT TESTS (pure stage functions, small synthetic inputs)
+   sanitize (negative scale, merge, rigid part split), unit guess, up-axis scoring, facing detection,
+   pivot, percentile capsule fit (outlier invariance), slice profile, landmark refinement, mirror
+   enforcement, skeleton sanity rules (each rule has a failing fixture), geodesic weights (sum=1, <=4),
+   smoothing, quality-check math, glTF extras (de)serialization.
+
+B. END-TO-END ON SYNTHETIC MODELS: the 9 self-test models from the self-test generator
+   (humanoid_T, humanoid_A, chibi_T, chibi_sword, z_up_cm, rotated_offset, arms_down, prerigged, broken)
+   with ground-truth joints; compare landmarks/skeleton to the truth and apply the acceptance limits.
+
+C. REAL MODEL PROTOCOL: mau_tho.glb  (AI-generated, raw, T-pose)
+   C1. INSPECT report (printed before running): file size, nodes, meshes, triangles, materials/textures,
+       UV present, has skin? has animation?, raw bounds, guessed units/up/facing + confidence,
+       boundary-edge count (holes), non-manifold edges, degenerate triangles, connected components
+       (count, volumes), pose type, head/height ratio (proportion profile).
+   C2. AUTOMATED ASSERTIONS (no ground truth, so these are metric based):
+       - hadSkeleton = false and no animation; pose type T (confidence >= 0.7) or the app asks the user;
+       - proportion profile is realistic or stocky (not chibi) unless the head ratio says otherwise;
+       - after the user's orientation confirm, no further rotation is needed; facing +Z, minY = 0;
+       - all 14 required landmarks have confidence >= 0.5 or are flagged for confirmation;
+       - skeleton sanity rules PASS; joints lie INSIDE the body volume (>= 98% of joints);
+       - wrist landmarks are at the wrist, not at the fingertips (wrist-to-fingertip distance >= 5% of height);
+       - capsule: containedRatio >= 0.95, oversizeRatio <= 1.3, feet at y = 0 within 1 cm;
+       - skin: weights valid, bleed metric within limits, rigid parts (if any) attached;
+       - quality grade >= B, total pipeline time within the budget below.
+   C3. VISUAL CHECKLIST (the app displays 8 screenshots; the user ticks each, results go in the report):
+       orientation arrow on the chest side, capsule hugging the body, skeleton inside the body,
+       elbows/knees at the real joints, hand/finger deformation on arm raise, hips/pelvis on leg lift,
+       neck/head on yaw, idle + walk proof without tearing.
+   C4. GOLDEN SNAPSHOT: after the first accepted run the user presses "Lưu làm chuẩn" and the app stores
+       numbers only (<= 20 KB: heightMeters, capsule, landmarks, bone lengths, grade, metric values).
+       Later runs compare: landmarks within 1% of height, capsule within 2%, grade not lower. Any change to
+       pipeline code must keep the golden test green or explain the change.
+
+D. INVARIANCE AND CALIBRATION
+   - Apply the 24 axis-aligned orientations x random uniform scales (0.01x..100x) x random translations to
+     mau_tho and to the synthetic models. After Normalize, capsule dimensions and landmark positions
+     (relative to height) must match the baseline within 1%.
+   - Confidence calibration: count cases where orientation/facing is WRONG while confidence >= 0.7.
+     This count must be 0 (wrong answers must come with low confidence so the app asks the user).
+   - Mirror test: flip the model in X. Left/right bone names must still follow "+X = character's left"
+     after confirmation (no swapped left/right limbs).
+
+E. MUTATION / ROBUSTNESS (on mau_tho; each expects grade >= C, no crash, within time budget)
+   remove 3% of triangles (holes), vertex noise 0.2% of height, decimate to 50% and 25% triangles,
+   subdivide x1 (4x triangles), unindexed (duplicated) vertices, flipped normals / negative scale,
+   arms bent 15° from horizontal, a floating accessory sphere near the hand, non-uniform scale 1:1.2,
+   texture removed.
+
+F. FAILURE HANDLING (clean Vietnamese message, no hang, UI recovers, Cancel works)
+   corrupted GLB bytes, zero triangles, NaN positions, a 1M-triangle model (warn/refuse within 2 s of load),
+   two characters in one file (detect and ask which one), lines/points only, a flat plane, huge textures.
+
+G. DETERMINISM, PERFORMANCE, MEMORY
+   - Same input 3 times -> identical profile hash and weights within 1e-6.
+   - Budget: pipeline on mau_tho (or a 50k-triangle model) <= 10 s total in the Worker, main thread blocked
+     <= 100 ms at any time; print a table of ms per stage.
+   - Run the pipeline 5 times then dispose: renderer.info.memory.geometries/textures back to the baseline
+     (+/- 5%), workers terminated, no leaked listeners.
+
+H. DOWNSTREAM INTEGRATION (proves the rig is useful in practice)
+   1. Play the procedural idle/walk/slash on the new rig: no NaN, bounded displacement, deformation metrics pass.
+   2. Combat Playtest: the capsule collider matches the visual (feet on the floor within 1 cm, capsule axis
+      aligned with the body); the weapon socket socket_hand_r is within 3% of height of the wrist.
+   3. Export character.glb + profile.json, reload in a clean Three.js scene: same bone count, skin present,
+      bounding box within 0.5%, capsule extras present; re-import into the app reproduces the same results.
+   4. The Animation tab unlocks only after a valid rig; a library clip plays without a T-pose or distortion.
+   5. AI Pose (if present) resolves all 20 bone roles on the new rig and a "vẫy tay phải" script solves
+      without errors.
+
+ACCEPTANCE: "Chạy tất cả" shows no FAIL; every NOT RUN has a stated reason; the report is exported;
+regression of the existing tabs is reported; the golden snapshot for mau_tho is saved and green.
+```
+
+---
+
+## 3. Bộ tự kiểm thử trong app (làm ở P1, dùng mãi)
+
+AI Studio không chạy được vitest, nên đặt kiểm thử **ngay trong app**: nút **"Chạy bộ kiểm thử pipeline"** trong panel dev.
+
+```
+SELF-TEST GENERATOR (src/pipeline/selftest/)
+Procedurally generate UN-RIGGED raw meshes (merged capsules/spheres/boxes) WITH ground-truth joints:
+ 1. humanoid_T     : realistic proportions, T-pose
+ 2. humanoid_A     : A-pose
+ 3. chibi_T        : head ratio ~0.4, short limbs, T-pose
+ 4. chibi_sword    : chibi + long sword in the right hand + wide arms (stress for capsule)
+ 5. z_up_cm        : model 180 cm tall in centimeters, Z-up
+ 6. rotated_offset : rotated 90° around Y, pivot far from the feet
+ 7. arms_down      : arms touching the torso (must trigger the guided path)
+ 8. prerigged      : already has a skeleton (must be detected and not re-rigged)
+ 9. broken         : overlapping bones / zero weights injected (must grade Fail)
+10. mau_tho        : REAL AI-generated raw T-pose model (public/testdata/mau_tho.glb), see PHASE P6 section C
+Run S0..S7 on each (no UI), compare against ground truth, print a results table with PASS/FAIL, time per
+stage, and the grade. Also keep a "Thêm model thật" slot to run the same table on user files.
+```
+
+**Bạn tự kiểm tra thêm bằng model thật:** thử ít nhất 3 file: 1 người thực tế (CC0, ví dụ Quaternius hoặc Mixamo), 1 chibi, 1 model có vũ khí. Ghi lại hạng và thời gian.
+
+---
+
+## 4. Bảng nghiệm thu tổng hợp
+
+| # | Tiêu chí | Giới hạn | Phase |
+|---|---|---|---|
+| 1 | Chiều cao sau chuẩn hoá | = mục tiêu ±0.5%, minY = 0 ±1 mm | P1 |
+| 2 | Hướng đúng cho 100% model tự kiểm thử | +Z, Y-up | P1 |
+| 3 | Capsule: contained / oversize | ≥ 0.95 / ≤ 1.3; kiếm/tay dang đổi radius ≤ 5% | P1 |
+| 4 | Sai số landmark | < 3% chiều cao (chibi < 4%) | P2 |
+| 5 | Đối xứng xương | < 1.5% chiều cao | P2 |
+| 6 | Quy tắc xương | đủ số xương, không trùng, liên thông | P2 |
+| 7 | Trọng số hợp lệ | tổng = 1 ± 1e-3, ≤ 4 ảnh hưởng | P3 |
+| 8 | Weight bleed khi giơ tay | < 2 cm ở phần xa | P3 |
+| 9 | Thời gian skin 50k tam giác | ≤ 10 s, UI không đứng > 100 ms | P3 |
+| 10 | Hạng chất lượng self-test | A hoặc B; model `broken` ra Fail đúng lý do | P4 |
+| 11 | Cổng chặn Animation khi chưa có rig | khoá → mở sau khi dựng xong | P4 |
+| 12 | Export → import lại | giống hệt capsule/xương/weights | P5 |
+| 13 | Animation mẫu trên nhân vật vừa dựng | không T-pose, không méo, không NaN | P5 |
+| 14 | `mau_tho.glb`: hạng chất lượng, khớp nằm trong thân, wrist ≠ đầu ngón | ≥ B, ≥ 98% khớp trong thân | P6 |
+| 15 | Bất biến: 24 hướng × tỉ lệ × dịch chuyển | capsule/landmark lệch ≤ 1% | P6 |
+| 16 | Hiệu chỉnh độ tin cậy | số ca sai hướng mà confidence ≥ 0.7 = 0 | P6 |
+| 17 | Đột biến (lỗ, nhiễu, decimate, subdivide, tay cong...) | hạng ≥ C, không crash | P6 |
+| 18 | Xử lý lỗi (file hỏng, 0 tam giác, 1M tam giác, 2 nhân vật) | báo lỗi tiếng Việt, không treo | P6 |
+| 19 | Xác định và bộ nhớ | 3 lần chạy giống hệt; bộ nhớ về mức đầu ±5% | P6 |
+| 20 | Golden snapshot | landmark ≤ 1% chiều cao, capsule ≤ 2%, hạng không thấp hơn | P6 |
+| 21 | Tích hợp: capsule/socket/export/Animation/AI Pose | chân chạm sàn ≤ 1 cm, socket ≤ 3% chiều cao | P6 |
+
+---
+
+## 5. Khối báo cáo (dán cuối MỖI phase)
+
+```
+Report honestly after this phase:
+1. Existing files modified and the exact hooks added
+2. New files created
+3. Features implemented (only what exists in code)
+4. Self-test results table: each model x each check = PASS / FAIL / NOT RUN, plus measured numbers
+5. Performance: ms per stage on the 50k-triangle test, longest main-thread block
+6. Regression check: existing tabs (Animation, AI, Combat, VFX, Export) still work
+7. Known limitations (which models will NOT work yet and why)
+Do not claim a feature works unless it was implemented and tested. Do not touch anything outside this phase.
+```
+
+---
+
+## 6. Giới hạn thực tế (nói rõ để kỳ vọng đúng)
+
+- Pipeline nhắm tới **nhân vật hai chân dạng người** (thực tế, chibi, stocky). Gấu bốn chân, rồng, rắn... cần template riêng (dùng Rig Editor); phase đầu chỉ cho capsule + rig thủ công.
+- Model **tay dính thân** hoặc mesh hở/không đóng kín có thể cần bạn xác nhận landmark; app sẽ hỏi thay vì đoán.
+- Skin tự động cho kết quả tốt ở mức dùng được với animation game, không thay thế việc tinh chỉnh bằng tay cho nhân vật chất lượng cao: vì vậy có hạng A/B/C và công cụ vẽ trọng số tối thiểu.

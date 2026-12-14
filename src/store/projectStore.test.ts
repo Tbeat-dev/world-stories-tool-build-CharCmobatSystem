@@ -38,7 +38,7 @@ describe('Pipeline Integration: Store, Gating, Animator, Item/Move & Export V2',
 
     expect(rawGates.character.unlocked).toBe(true);
     expect(rawGates.animation.unlocked).toBe(false);
-    expect(rawGates.animation.reason).toContain('Cần rig');
+    expect(rawGates.animation.reason).toContain('Chưa có rig hợp lệ');
     expect(rawGates.animator.unlocked).toBe(false);
     expect(rawGates.items_moves.unlocked).toBe(false);
     expect(rawGates.gameplay.unlocked).toBe(false);
